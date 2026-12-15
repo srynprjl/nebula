@@ -35,7 +35,9 @@ You can search entries, open one entry, change its fields, and save your changes
 - **Grid view** — Browse applications as large icon tiles.
 - **Fast search** — Find entries by name, ID, command, icon, categories, or keywords.
 - **System and local views** — See system files, local files, and local overrides clearly.
-- **Safe saving** — Local files are saved atomically. Read-only system files become local overrides.
+- **Safe saving** — Local files are saved atomically. Read-only system files become local overrides. Before each save, the file being replaced is copied to a `<name>.nebula-backup` file beside it. **Undo last save** in the editor footer restores that copy with one click.
+- **Duplicate an app** — **Duplicate app** in the editor footer makes an unsaved local copy named “(copy)”. Click **Save** to write it as its own menu entry.
+- **Actions list check** — The editor warns when the `Actions` list and the `[Desktop Action]` groups do not match (a listed name with no group, or a group not in the list), and it will not save until they match. **Add action group** creates a new group and adds it to the list. **Remove this action group** deletes a group and its list name.
 - **Preserved file content** — Comments, localized names, and unknown keys stay in the file.
 - **Icon support** — Theme icons and image paths work. PNG, JPEG, GIF, WebP, TIFF, BMP, ICO, and SVG files are supported. **Browse** opens an icon browser for theme icons. **Choose file** opens a file chooser for PNG and other image files.
 - **Native look** — The app uses libcosmic, so it follows your desktop theme and accent colors.
@@ -53,7 +55,7 @@ You can change:
 - Categories
 - Keywords
 - MIME types
-- Actions (list, plus Name, Command, and Icon for each [Desktop Action] group)
+- Actions (list, plus Name, Command, and Icon for each [Desktop Action] group; groups can be added and removed)
 - Only show in / Not show in
 - Command
 - Test command (TryExec)

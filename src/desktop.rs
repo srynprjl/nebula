@@ -98,6 +98,70 @@ impl Default for EntryFields {
 }
 
 impl EntryFields {
+    /// Read the `Actions` list. Each item is one action id.
+    pub fn action_list(&self) -> Vec<String> {
+        self.actions
+            .split(';')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
+    /// Set the `Actions` list from action ids. One `;` ends the value.
+    pub fn set_action_list(&mut self, ids: &[String]) {
+        self.actions = if ids.is_empty() {
+            String::new()
+        } else {
+            format!("{};", ids.join(";"))
+        };
+    }
+
+    /// The first action id from `base` that no group uses yet.
+    pub fn free_action_id(&self, base: &str) -> String {
+        let base = base.trim();
+        let base = if base.is_empty() { "new-action" } else { base };
+        if !self.actions_groups.iter().any(|group| group.id == base) {
+            return base.to_owned();
+        }
+        for index in 2.. {
+            let candidate = format!("{base}-{index}");
+            if !self
+                .actions_groups
+                .iter()
+                .any(|group| group.id == candidate)
+            {
+                return candidate;
+            }
+        }
+        base.to_owned()
+    }
+
+    /// Problems where the `Actions` list and the groups do not match.
+    pub fn action_mismatches(&self) -> Vec<String> {
+        let listed = self.action_list();
+        if listed.is_empty() && self.actions_groups.is_empty() {
+            return Vec::new();
+        }
+        let mut problems = Vec::new();
+        for id in &listed {
+            if !self.actions_groups.iter().any(|group| &group.id == id) {
+                problems.push(format!(
+                    "Actions list has '{id}' but there is no [Desktop Action {id}] group."
+                ));
+            }
+        }
+        for group in &self.actions_groups {
+            if !listed.iter().any(|id| id == &group.id) {
+                problems.push(format!(
+                    "[Desktop Action {}] is not in the Actions list, so the menu will not show it.",
+                    group.id
+                ));
+            }
+        }
+        problems
+    }
+
     /// An entry is hidden from menus when either hidden flag is set.
     pub fn visible(&self) -> bool {
         !self.no_display && !self.hidden
@@ -487,6 +551,17 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
     let mut action_pending: Vec<(&'static str, String)> = Vec::new();
     let mut action_removals: Vec<&'static str> = Vec::new();
     let mut current_action: Option<usize> = None;
+    let mut skipping_action = false;
+    let added_actions: Vec<&ActionGroup> = new
+        .actions_groups
+        .iter()
+        .filter(|group| {
+            !old.actions_groups
+                .iter()
+                .any(|old_group| old_group.id == group.id)
+        })
+        .collect();
+    let mut appended_added = false;
 
     for line in lines {
         let trimmed = line.trim_start_matches('\u{feff}').trim();
@@ -494,14 +569,28 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
             if in_desktop_entry {
                 flush_pending(&mut out, &mut pending);
             }
-            if current_action.is_some() {
+            if current_action.is_some() && !skipping_action {
                 flush_pending(&mut out, &mut action_pending);
             }
+            if skipping_action && !in_desktop_entry {
+                append_added_actions(&mut out, &added_actions, &mut appended_added);
+            }
+            skipping_action = false;
             in_desktop_entry = trimmed == "[Desktop Entry]";
             found_group |= in_desktop_entry;
             current_action = action_id_of_group(trimmed)
                 .and_then(|id| old.actions_groups.iter().position(|group| group.id == id));
             if let Some(index) = current_action {
+                if !new
+                    .actions_groups
+                    .iter()
+                    .any(|group| group.id == old.actions_groups[index].id)
+                {
+                    skipping_action = true;
+                    action_pending.clear();
+                    action_removals.clear();
+                    continue;
+                }
                 action_pending.clear();
                 action_removals.clear();
                 let (old_action, new_action) =
@@ -520,10 +609,18 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
                 update_action_string!(name, "Name");
                 update_action_string!(icon, "Icon");
                 if new_action.exec != old_action.exec {
-                    action_pending.push(("Exec", new_action.exec.clone()));
+                    if new_action.exec.trim().is_empty() {
+                        action_removals.push("Exec");
+                    } else {
+                        action_pending.push(("Exec", new_action.exec.clone()));
+                    }
                 }
             }
             out.push(line.clone());
+            continue;
+        }
+
+        if skipping_action {
             continue;
         }
 
@@ -571,9 +668,10 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
         flush_pending(&mut out, &mut pending);
     }
 
-    if current_action.is_some() {
+    if current_action.is_some() && !skipping_action {
         flush_pending(&mut out, &mut action_pending);
     }
+    append_added_actions(&mut out, &added_actions, &mut appended_added);
 
     if !found_group {
         if out.iter().any(|line| !line.trim().is_empty()) {
@@ -594,6 +692,28 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
 fn action_id_of_group(header: &str) -> Option<&str> {
     let inner = header.trim_start_matches('[').trim_end_matches(']');
     inner.strip_prefix("Desktop Action ")
+}
+
+fn append_added_actions(out: &mut Vec<String>, added: &[&ActionGroup], appended: &mut bool) {
+    if *appended {
+        return;
+    }
+    *appended = true;
+    for group in added {
+        if !out.last().is_some_and(|line| line.trim().is_empty()) {
+            out.push(String::new());
+        }
+        out.push(format!("[Desktop Action {}]", group.id));
+        if !group.name.trim().is_empty() {
+            out.push(format!("Name={}", encode_string(&group.name)));
+        }
+        if !group.exec.trim().is_empty() {
+            out.push(format!("Exec={}", group.exec));
+        }
+        if !group.icon.trim().is_empty() {
+            out.push(format!("Icon={}", encode_string(&group.icon)));
+        }
+    }
 }
 
 fn flush_pending(out: &mut Vec<String>, pending: &mut Vec<(&'static str, String)>) {
@@ -647,6 +767,23 @@ fn encode_string(value: &str) -> String {
 /// Check whether this process can open an existing file for writing.
 pub fn is_writable(path: &Path) -> bool {
     fs::OpenOptions::new().write(true).open(path).is_ok()
+}
+
+/// Save a backup copy of a file before a save overwrites it.
+pub fn backup_entry(path: &Path) -> io::Result<PathBuf> {
+    let backup = backup_path(path);
+    if let Some(parent) = backup.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(path, &backup)?;
+    Ok(backup)
+}
+
+/// The backup path for a file.
+pub fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map(ToOwned::to_owned).unwrap_or_default();
+    name.push(".nebula-backup");
+    path.with_file_name(name)
 }
 
 /// Write an entry file.
@@ -979,6 +1116,89 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
             .count();
         assert_eq!(leftovers, 0);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn added_action_group_is_appended_and_list_mismatch_is_reported() {
+        let raw = "[Desktop Entry]\nType=Application\nName=App\nExec=app\nActions=new;\n\n[Desktop Action new]\nName=New\nExec=app --new\n";
+        let old = parse_fields(raw).unwrap();
+        let mut new = old.clone();
+        assert!(new.action_mismatches().is_empty());
+
+        // Add a group the way the editor does: new id, plus list entry.
+        let id = new.free_action_id("new-action");
+        new.actions_groups.push(ActionGroup {
+            id: id.clone(),
+            name: "Extra".to_owned(),
+            exec: "app --extra".to_owned(),
+            icon: String::new(),
+        });
+        let mut ids = new.action_list();
+        ids.push(id);
+        new.set_action_list(&ids);
+        assert_eq!(new.actions, "new;new-action;");
+        assert!(new.action_mismatches().is_empty());
+
+        let rendered = render_fields(raw, &old, &new);
+        assert!(rendered.contains("\nActions=new;new-action;\n"));
+        assert!(rendered.contains("[Desktop Action new-action]\nName=Extra\nExec=app --extra\n"));
+        let back = parse_fields(&rendered).unwrap();
+        assert_eq!(back.actions_groups.len(), 2);
+        assert!(back.action_mismatches().is_empty());
+
+        // A list name without a group, and a group not in the list, both warn.
+        let mut broken = new.clone();
+        broken.actions_groups.pop();
+        let problems = broken.action_mismatches();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("new-action"));
+        let mut orphan = new.clone();
+        orphan.set_action_list(&["new".to_owned()]);
+        let problems = orphan.action_mismatches();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("new-action"));
+        // Ids are unique even when the base name is taken.
+        assert_eq!(new.free_action_id("new-action"), "new-action-2");
+    }
+
+    #[test]
+    fn removed_action_group_lines_are_dropped_when_saved() {
+        let raw = "[Desktop Entry]\nType=Application\nName=App\nExec=app\nActions=new;old;\n\n[Desktop Action new]\nName=New\nExec=app --new\n\n[Desktop Action old]\nName=Old\nExec=app --old\nX-Keep=1\n";
+        let old = parse_fields(raw).unwrap();
+        let mut new = old.clone();
+        new.actions_groups.retain(|group| group.id != "old");
+        new.set_action_list(&["new".to_owned()]);
+        assert!(new.action_mismatches().is_empty());
+
+        let rendered = render_fields(raw, &old, &new);
+        assert!(!rendered.contains("[Desktop Action old]"));
+        assert!(!rendered.contains("app --old"));
+        assert!(!rendered.contains("X-Keep"));
+        assert!(rendered.contains("\nActions=new;\n"));
+        assert!(rendered.contains("[Desktop Action new]\nName=New\nExec=app --new\n"));
+        let back = parse_fields(&rendered).unwrap();
+        assert_eq!(back.actions_groups.len(), 1);
+        assert_eq!(back.actions_groups[0].id, "new");
+    }
+
+    #[test]
+    fn backup_entry_copies_the_file_beside_it() {
+        let root = temp_dir("backup");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("app.desktop");
+        fs::write(&path, "Name=Before\n").unwrap();
+
+        let backup = backup_entry(&path).unwrap();
+        assert_eq!(backup, root.join("app.desktop.nebula-backup"));
+        assert_eq!(backup_path(&path), backup);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "Name=Before\n");
+
+        // A second backup overwrites the first copy.
+        fs::write(&path, "Name=After\n").unwrap();
+        backup_entry(&path).unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "Name=After\n");
 
         fs::remove_dir_all(&root).unwrap();
     }

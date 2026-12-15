@@ -22,6 +22,7 @@ const WINDOW_TITLE: &str = "Nebula";
 /// Config version and key for the saved “Hidden apps last” choice.
 const CONFIG_VERSION: u64 = 1;
 const GROUP_HIDDEN_KEY: &str = "group_hidden_apps";
+const SORT_MODE_KEY: &str = "sort_mode";
 const SIDEBAR_WIDTH: f32 = 350.0;
 // One fixed size for every grid tile. The sidebar text area is
 // SIDEBAR_WIDTH minus the panel padding (space_m = 16 on each side):
@@ -101,6 +102,15 @@ pub enum SortMode {
     Categories,
     Source,
     HiddenFirst,
+}
+
+/// The file a backup belongs to: a file name without `.nebula-backup`.
+fn backup_target(backup: &Path) -> Option<PathBuf> {
+    let name = backup
+        .file_name()?
+        .to_str()?
+        .strip_suffix(".nebula-backup")?;
+    Some(backup.with_file_name(name))
 }
 
 impl SortMode {
@@ -193,6 +203,10 @@ pub enum Message {
     SetTerminal(bool),
     SetDBusActivatable(bool),
     SetStartupNotify(bool),
+    AddAction,
+    RemoveAction(usize),
+    UndoLastSave,
+    DuplicateApp,
     Save,
     SaveLocal,
     NewApp,
@@ -383,6 +397,8 @@ pub struct AppModel {
     confirm_delete: bool,
     icon_browser: Option<IconBrowser>,
     icon_files: Option<IconFiles>,
+    /// Last backup made by a save. File to restore, and the entry it came from.
+    last_backup: Option<(PathBuf, EntryKey)>,
 }
 
 impl cosmic::Application for AppModel {
@@ -453,6 +469,15 @@ impl cosmic::Application for AppModel {
             })
             .unwrap_or(true);
 
+        let sort_mode = config
+            .as_ref()
+            .and_then(|config| {
+                use cosmic::cosmic_config::ConfigGet;
+                config.get::<usize>(SORT_MODE_KEY).ok()
+            })
+            .map(SortMode::from_index)
+            .unwrap_or(SortMode::NameAsc);
+
         let mut app = AppModel {
             core,
             nav,
@@ -466,7 +491,7 @@ impl cosmic::Application for AppModel {
             query: String::new(),
             group_hidden_apps,
             config,
-            sort_mode: SortMode::NameAsc,
+            sort_mode,
             drafts: HashMap::new(),
             confirm_close: false,
             close_after_save: false,
@@ -475,6 +500,7 @@ impl cosmic::Application for AppModel {
             confirm_delete: false,
             icon_browser: None,
             icon_files: None,
+            last_backup: None,
         };
         app.set_header_title(WINDOW_TITLE.to_owned());
         let command = app.update_title();
@@ -612,6 +638,10 @@ impl cosmic::Application for AppModel {
             }
             Message::SortBy(index) => {
                 self.sort_mode = SortMode::from_index(index);
+                if let Some(config) = &self.config {
+                    use cosmic::cosmic_config::ConfigSet;
+                    let _ = config.set(SORT_MODE_KEY, self.sort_mode.index());
+                }
             }
             Message::GroupHiddenApps(group) => {
                 self.group_hidden_apps = group;
@@ -622,6 +652,40 @@ impl cosmic::Application for AppModel {
             }
             Message::Refresh => self.refresh(true),
             Message::Select(key) => self.select(key),
+            Message::AddAction => {
+                if let Some(form) = &mut self.form {
+                    let id = form.fields.free_action_id("new-action");
+                    form.fields.actions_groups.push(desktop::ActionGroup {
+                        id: id.clone(),
+                        name: String::new(),
+                        exec: form.fields.exec.clone(),
+                        icon: String::new(),
+                    });
+                    let mut ids = form.fields.action_list();
+                    ids.push(id);
+                    form.fields.set_action_list(&ids);
+                    self.status = None;
+                    self.confirm_delete = false;
+                }
+                self.sync_draft();
+            }
+            Message::RemoveAction(index) => {
+                if let Some(form) = &mut self.form {
+                    if let Some(action) = form.fields.actions_groups.get(index).cloned() {
+                        let mut ids = form.fields.action_list();
+                        ids.retain(|id| id != &action.id);
+                        form.fields.set_action_list(&ids);
+                    }
+                    if form.fields.actions_groups.get(index).is_some() {
+                        form.fields.actions_groups.remove(index);
+                    }
+                    self.status = None;
+                    self.confirm_delete = false;
+                }
+                self.sync_draft();
+            }
+            Message::UndoLastSave => self.undo_last_save(),
+            Message::DuplicateApp => self.duplicate_app(),
             Message::ActionField(index, field, value) => {
                 if let Some(form) = &mut self.form
                     && let Some(action) = form.fields.actions_groups.get_mut(index)
@@ -1133,6 +1197,79 @@ impl AppModel {
         self.confirm_delete = false;
     }
 
+    fn duplicate_app(&mut self) {
+        let Some(source_form) = self.form.clone() else {
+            return;
+        };
+        self.stash_form();
+        if self.active_page() == Page::System {
+            if let Some(id) = self.nav_id_for(Page::Local) {
+                self.nav.activate(id);
+            }
+        }
+        let file_name = self.free_local_file_name();
+        let key = EntryKey {
+            source: Source::Local,
+            file_name: file_name.clone(),
+        };
+        let mut form = source_form;
+        form.key = key.clone();
+        form.path = self.user_dir.join(&file_name);
+        form.is_new = true;
+        // The copy is unsaved until Save. Make it dirty so Save is enabled.
+        form.original = EntryFields::default();
+        form.original.entry_type = "Application".to_owned();
+        form.raw = "[Desktop Entry]\nType=Application\n".to_owned();
+        if !form.fields.name.trim().is_empty() {
+            form.fields.name = format!("{} (copy)", form.fields.name.trim());
+        }
+        self.form = Some(form);
+        self.selected = Some(key);
+        self.status = Some(Status::info(
+            "Copy made. Click Save to write the new local app.",
+        ));
+        self.confirm_delete = false;
+    }
+
+    fn undo_last_save(&mut self) {
+        let Some((backup, entry_key)) = self.last_backup.take() else {
+            return;
+        };
+        // The backup is next to the saved file. Restore that file,
+        // not `entry_key`'s folder: a system save may have made a
+        // local override, and then the backup sits beside the local file.
+        let target = backup_target(&backup).unwrap_or_else(|| {
+            if entry_key.source == Source::Local {
+                self.user_dir.join(&entry_key.file_name)
+            } else {
+                self.system_dir.join(&entry_key.file_name)
+            }
+        });
+        match fs::copy(&backup, &target) {
+            Ok(_) => {
+                self.reload_entries();
+                self.drafts.remove(&entry_key);
+                if self.selected.as_ref() == Some(&entry_key) {
+                    self.load_entry_fresh(entry_key.clone());
+                }
+                if let Some(form) = &self.form {
+                    if form.key == entry_key {
+                        self.load_entry_fresh(entry_key);
+                    }
+                }
+                self.status = Some(Status::success(format!(
+                    "Undid the last save for {}. Restored from backup.",
+                    target.display()
+                )));
+            }
+            Err(error) => {
+                self.status = Some(Status::error(format!(
+                    "Could not undo the last save: {error}"
+                )));
+            }
+        }
+    }
+
     /// Find a local file name that is not in use.
     fn free_local_file_name(&self) -> String {
         let taken: HashSet<&str> = self
@@ -1170,6 +1307,10 @@ impl AppModel {
         let result = self.savewrite(&form, force_local);
         match result {
             Ok(saved_path) => {
+                let backup = desktop::backup_path(&saved_path);
+                if backup.exists() {
+                    self.last_backup = Some((backup, form.key.clone()));
+                }
                 self.finish_save(&form, &saved_path, force_local);
             }
             Err(error) => {
@@ -1180,7 +1321,13 @@ impl AppModel {
 
     /// Save one form without a status line. Used by Save all.
     fn save_form_quiet(&mut self, form: &Form, force_local: bool) -> Result<(), String> {
-        self.savewrite(form, force_local).map(|_| ())
+        let path = self.savewrite(form, force_local)?;
+        // Keep the backup for one-click undo. Save all can back up many files; the button restores the last one.
+        let backup = desktop::backup_path(&path);
+        if backup.exists() {
+            self.last_backup = Some((backup, form.key.clone()));
+        }
+        Ok(())
     }
 
     fn savewrite(&self, form: &Form, force_local: bool) -> Result<std::path::PathBuf, String> {
@@ -1223,9 +1370,19 @@ impl AppModel {
                 ));
             }
         }
+        let problems = form.fields.action_mismatches();
+        if !problems.is_empty() {
+            return Err(format!(
+                "Actions list and action groups do not match. {} Changes were not saved.",
+                problems.join(" ")
+            ));
+        }
         let content = desktop::render_fields(&form.raw, &form.original, &form.fields);
         let save_local = force_local || form.key.source == Source::Local;
         if !save_local {
+            if form.path.exists() {
+                let _ = desktop::backup_entry(&form.path);
+            }
             match desktop::write_entry(&form.path, &content, false) {
                 Ok(()) => return Ok(form.path.clone()),
                 Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
@@ -1235,6 +1392,9 @@ impl AppModel {
             }
         }
         let local_path = self.user_dir.join(&form.key.file_name);
+        if local_path.exists() {
+            let _ = desktop::backup_entry(&local_path);
+        }
         match desktop::write_entry(&local_path, &content, true) {
             Ok(()) => Ok(local_path),
             Err(error) => Err(format!("Could not save {}: {error}", local_path.display())),
@@ -2168,6 +2328,16 @@ impl AppModel {
             .spacing(space.space_l)
             .width(Length::Fill);
 
+        let mismatches = form.fields.action_mismatches();
+        if !mismatches.is_empty() {
+            column = column.push(
+                widget::text::body(format!("Warning: {}", mismatches.join(" ")))
+                    .width(Length::Fill),
+            );
+        }
+        column =
+            column.push(widget::button::standard("Add action group").on_press(Message::AddAction));
+
         for (index, action) in form.fields.actions_groups.iter().enumerate() {
             let section = widget::settings::section::<Message>()
                 .title(format!("Action: {}", action.id))
@@ -2195,6 +2365,10 @@ impl AppModel {
                         .width(Length::Fill),
                 ));
             column = column.push(section);
+            column = column.push(
+                widget::button::text("Remove this action group")
+                    .on_press(Message::RemoveAction(index)),
+            );
         }
 
         if form.key.source == Source::Local && has_local_copy {
@@ -2234,7 +2408,16 @@ impl AppModel {
             actions = actions.push(widget::button::standard(label).on_press(Message::SaveLocal));
         }
 
+        if !form.is_new {
+            actions = actions
+                .push(widget::button::standard("Duplicate app").on_press(Message::DuplicateApp));
+        }
+
         actions = actions.push(widget::space::horizontal());
+
+        let undo_button = widget::button::standard("Undo last save")
+            .on_press_maybe(self.last_backup.is_some().then_some(Message::UndoLastSave));
+        actions = actions.push(undo_button);
 
         if form.key.source == Source::Local && !form.is_new && !self.confirm_delete {
             actions =
@@ -2592,6 +2775,48 @@ mod hidden_group_tests {
             .unwrap();
         assert!(saved);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sort_choice_defaults_and_round_trips() {
+        use cosmic::cosmic_config::{Config, ConfigGet, ConfigSet};
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("nebula-sort-test-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = Config::with_custom_path(APP_ID, CONFIG_VERSION, root.clone()).unwrap();
+
+        // First run: no saved value, so the default is Name (A-Z).
+        let missing = config.get::<usize>(SORT_MODE_KEY);
+        assert!(missing.is_err());
+        let default = missing
+            .map(SortMode::from_index)
+            .unwrap_or(SortMode::NameAsc);
+        assert_eq!(default, SortMode::NameAsc);
+
+        for mode in SortMode::ALL {
+            config.set(SORT_MODE_KEY, mode.index()).unwrap();
+            let saved = Config::with_custom_path(APP_ID, CONFIG_VERSION, root.clone())
+                .unwrap()
+                .get::<usize>(SORT_MODE_KEY)
+                .unwrap();
+            assert_eq!(SortMode::from_index(saved), mode);
+        }
+        // An unknown saved index falls back to the default.
+        assert_eq!(SortMode::from_index(usize::MAX), SortMode::NameAsc);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backup_target_strips_the_backup_suffix() {
+        assert_eq!(
+            backup_target(Path::new("/apps/app.desktop.nebula-backup")),
+            Some(PathBuf::from("/apps/app.desktop"))
+        );
+        assert_eq!(backup_target(Path::new("/apps/app.desktop")), None);
     }
 
     #[test]
