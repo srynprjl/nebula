@@ -1247,8 +1247,13 @@ impl AppModel {
             .push(hidden_toggle)
             .align_y(Alignment::Center)
             .width(Length::Fill);
+        // The sidebar is a fixed 350px wide panel. Tiles fill the row
+        // width instead of using a fixed cell width. Fixed cells plus
+        // row gaps and button padding are wider than the panel text
+        // area, so the third column was clipped on the right.
+        // Each row pads itself to GRID_COLUMNS cells so a partial last
+        // row keeps the same column positions.
         const GRID_COLUMNS: usize = 3;
-        const GRID_CELL_WIDTH: f32 = 96.0;
         let mut grid = widget::column::with_capacity(entries.len() / GRID_COLUMNS + 1)
             .spacing(space.space_xs)
             .width(Length::Fill);
@@ -1294,8 +1299,12 @@ impl AppModel {
                         .on_press(Message::Select(key))
                         .selected(selected)
                         .padding(space.space_xs)
-                        .width(Length::Fixed(GRID_CELL_WIDTH)),
+                        .width(Length::Fill),
                 );
+            }
+
+            for _ in chunk.len()..GRID_COLUMNS {
+                row = row.push(widget::space::horizontal().width(Length::Fill));
             }
 
             grid = grid.push(row);
@@ -1923,7 +1932,8 @@ mod hidden_group_tests {
         let visible_entry = test_entry("visible.desktop", false);
         let mut entries = vec![&hidden_entry, &visible_entry];
         order_entries(&mut entries, SortMode::NameAsc, false);
-        assert_eq!(entries[0].fields.visible(), false);
+        assert_eq!(entries[0].file_name, "hidden.desktop");
+        assert_eq!(entries[1].file_name, "visible.desktop");
     }
 
     #[test]
