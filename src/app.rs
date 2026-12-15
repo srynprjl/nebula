@@ -12,6 +12,7 @@ use cosmic::widget::icon::Handle;
 use cosmic::widget::{self, about::About, icon, menu, nav_bar};
 
 use crate::desktop::{self, DesktopEntry, EntryFields, EntryKey, Source};
+use std::cmp::Ordering;
 
 const APP_ID: &str = "dev.sysnefo.AppMenuEditor";
 const APP_ICON: &[u8] = include_bytes!("../resources/dev.sysnefo.AppMenuEditor.svg");
@@ -60,10 +61,88 @@ pub enum Field {
     WorkingDir,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortMode {
+    NameAsc,
+    NameDesc,
+    FileNameAsc,
+    FileNameDesc,
+    Categories,
+    Source,
+    HiddenFirst,
+}
+
+impl SortMode {
+    const ALL: [Self; 7] = [
+        Self::NameAsc,
+        Self::NameDesc,
+        Self::FileNameAsc,
+        Self::FileNameDesc,
+        Self::Categories,
+        Self::Source,
+        Self::HiddenFirst,
+    ];
+
+    const ALL_LABELS: [&'static str; 7] = [
+        "Name (A-Z)",
+        "Name (Z-A)",
+        "File name (A-Z)",
+        "File name (Z-A)",
+        "Categories",
+        "Source",
+        "Hidden first",
+    ];
+
+    fn from_index(index: usize) -> Self {
+        Self::ALL.get(index).copied().unwrap_or(Self::NameAsc)
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|mode| *mode == self).unwrap_or(0)
+    }
+
+    fn compare(self, left: &DesktopEntry, right: &DesktopEntry) -> Ordering {
+        let name = |entry: &DesktopEntry| entry.display_name().to_lowercase();
+        match self {
+            Self::NameAsc => name(left).cmp(&name(right)),
+            Self::NameDesc => name(right).cmp(&name(left)),
+            Self::FileNameAsc => left
+                .file_name
+                .to_lowercase()
+                .cmp(&right.file_name.to_lowercase()),
+            Self::FileNameDesc => right
+                .file_name
+                .to_lowercase()
+                .cmp(&left.file_name.to_lowercase()),
+            Self::Categories => left
+                .fields
+                .categories
+                .trim_start_matches(';')
+                .to_lowercase()
+                .cmp(
+                    &right
+                        .fields
+                        .categories
+                        .trim_start_matches(';')
+                        .to_lowercase(),
+                )
+                .then_with(|| name(left).cmp(&name(right))),
+            Self::Source => left
+                .source
+                .cmp(&right.source)
+                .then_with(|| name(left).cmp(&name(right))),
+            Self::HiddenFirst => (!left.fields.visible())
+                .cmp(&(!right.fields.visible()))
+                .then_with(|| name(left).cmp(&name(right))),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Message {
     Search(String),
     ClearSearch,
+    SortBy(usize),
     GroupHiddenApps(bool),
     Refresh,
     Select(EntryKey),
@@ -202,6 +281,7 @@ pub struct AppModel {
     query: String,
     /// Move hidden entries after visible entries. On by default.
     group_hidden_apps: bool,
+    sort_mode: SortMode,
     status: Option<Status>,
     confirm_delete: bool,
 }
@@ -277,6 +357,7 @@ impl cosmic::Application for AppModel {
             form: None,
             query: String::new(),
             group_hidden_apps: true,
+            sort_mode: SortMode::NameAsc,
             status,
             confirm_delete: false,
         };
@@ -360,6 +441,9 @@ impl cosmic::Application for AppModel {
             }
             Message::ClearSearch => {
                 self.query.clear();
+            }
+            Message::SortBy(index) => {
+                self.sort_mode = SortMode::from_index(index);
             }
             Message::GroupHiddenApps(group) => {
                 self.group_hidden_apps = group;
@@ -463,7 +547,7 @@ impl AppModel {
     /// Put hidden entries after visible entries when the option is on.
     /// The sort is stable, so the name order inside each group stays the same.
     fn order_entries(&self, entries: &mut [&DesktopEntry]) {
-        order_entries(entries, self.group_hidden_apps);
+        order_entries(entries, self.sort_mode, self.group_hidden_apps);
     }
 
     fn reload_entries(&mut self) {
@@ -717,6 +801,19 @@ impl AppModel {
             .filter(|entry| entry.fields.visible())
             .count();
         let hidden_count = entries.len() - visible_count;
+        let sort_row = widget::row::with_capacity(3)
+            .push(widget::text::caption("Sort"))
+            .push(widget::space::horizontal())
+            .push(
+                widget::dropdown::dropdown(
+                    &SortMode::ALL_LABELS[..],
+                    Some(self.sort_mode.index()),
+                    Message::SortBy,
+                )
+                .width(Length::Fixed(150.0)),
+            )
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
         let count_text = if self.query.trim().is_empty() {
             format!("{total} {}", if total == 1 { "entry" } else { "entries" })
         } else {
@@ -830,10 +927,11 @@ impl AppModel {
                 .into()
         };
 
-        let sidebar = widget::column::with_capacity(6)
+        let sidebar = widget::column::with_capacity(7)
             .push(widget::text::title3(page.title()))
             .push(search)
             .push(count_row)
+            .push(sort_row)
             .push(hidden_row)
             .push(list_area)
             .spacing(space.space_s)
@@ -1291,10 +1389,12 @@ pub fn window_size() -> Size {
     Size::new(1180.0, 780.0)
 }
 
-/// Put hidden entries after visible entries when the option is on.
-/// The sort is stable, so the name order inside each group stays the same.
-fn order_entries(entries: &mut [&DesktopEntry], group_hidden: bool) {
-    if group_hidden {
+/// Sort entries by the chosen mode, then move hidden entries to the end
+/// when grouping is on. Hidden-first sort puts hidden entries first on
+/// purpose, so grouping does not move them in that case.
+fn order_entries(entries: &mut [&DesktopEntry], sort_mode: SortMode, group_hidden: bool) {
+    entries.sort_by(|left, right| sort_mode.compare(left, right));
+    if group_hidden && sort_mode != SortMode::HiddenFirst {
         entries.sort_by_key(|entry| !entry.fields.visible());
     }
 }
@@ -1308,7 +1408,7 @@ mod hidden_group_tests {
         let visible_entry = test_entry("visible.desktop", false);
         let hidden_entry = test_entry("hidden.desktop", true);
         let mut entries = vec![&hidden_entry, &visible_entry];
-        order_entries(&mut entries, true);
+        order_entries(&mut entries, SortMode::NameAsc, true);
         assert_eq!(entries[0].fields.visible(), true);
         assert_eq!(entries[1].fields.visible(), false);
     }
@@ -1318,8 +1418,23 @@ mod hidden_group_tests {
         let hidden_entry = test_entry("hidden.desktop", true);
         let visible_entry = test_entry("visible.desktop", false);
         let mut entries = vec![&hidden_entry, &visible_entry];
-        order_entries(&mut entries, false);
+        order_entries(&mut entries, SortMode::NameAsc, false);
         assert_eq!(entries[0].fields.visible(), false);
+    }
+
+    #[test]
+    fn sort_modes_order_entries() {
+        let mut alpha = test_entry("alpha.desktop", false);
+        alpha.fields.name = "Alpha".into();
+        let mut beta = test_entry("beta.desktop", false);
+        beta.fields.name = "Beta".into();
+        let mut entries = vec![&beta, &alpha];
+        order_entries(&mut entries, SortMode::NameAsc, false);
+        assert_eq!(entries[0].file_name, "alpha.desktop");
+        order_entries(&mut entries, SortMode::NameDesc, false);
+        assert_eq!(entries[0].file_name, "beta.desktop");
+        order_entries(&mut entries, SortMode::FileNameAsc, false);
+        assert_eq!(entries[0].file_name, "alpha.desktop");
     }
 
     fn test_entry(file_name: &str, hidden: bool) -> DesktopEntry {
