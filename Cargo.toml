@@ -6,6 +6,8 @@ license = "MIT"
 description = "Application menu editor for the COSMIC desktop"
 
 [dependencies]
+# Enables these image codecs for icons loaded through libcosmic/iced.
+image = { version = "0.25", default-features = false, features = ["gif", "tiff", "webp"] }
 libcosmic = { git = "https://github.com/pop-os/libcosmic.git", features = [
     "about",
     "wgpu",

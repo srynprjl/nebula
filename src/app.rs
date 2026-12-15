@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use cosmic::Application;
 use cosmic::app::Core;
@@ -7,6 +9,7 @@ use cosmic::iced::alignment::{Horizontal, Vertical};
 use cosmic::iced::{Alignment, Length, Size};
 use cosmic::prelude::*;
 use cosmic::widget::{self, about::About, icon, menu, nav_bar};
+use cosmic::widget::icon::Handle;
 
 use crate::desktop::{self, DesktopEntry, EntryFields, EntryKey, Source};
 
@@ -15,6 +18,8 @@ const APP_ICON: &[u8] = include_bytes!("../resources/dev.sysnefo.CosmicMenuEdito
 const WINDOW_TITLE: &str = "COSMIC Menu Editor";
 const SIDEBAR_WIDTH: f32 = 350.0;
 const FALLBACK_APP_ICON: &str = "application-x-executable-symbolic";
+
+static ICON_CACHE: Mutex<Option<HashMap<String, Option<Handle>>>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -716,7 +721,6 @@ impl AppModel {
         for entry in &entries {
             let key = entry.key();
             let selected = self.selected.as_ref() == Some(&key);
-            let icon_name = usable_icon_name(&entry.fields.icon, "application-x-executable");
             let mut caption = source_caption(entry, page, &system_ids, &local_ids).to_owned();
             if !entry.fields.visible() {
                 caption.push_str(" · Hidden");
@@ -725,7 +729,7 @@ impl AppModel {
             caption.push_str(entry.id());
 
             let content = widget::row::with_capacity(2)
-                .push(widget::icon::from_name(icon_name).size(32))
+                .push(app_icon(&entry.fields.icon, 32))
                 .push(
                     widget::column::with_capacity(2)
                         .push(widget::text::body(entry.display_name()))
@@ -826,7 +830,6 @@ impl AppModel {
             (Source::Local, false) => "Local file",
         };
 
-        let icon_name = usable_icon_name(&form.fields.icon, "application-x-executable");
         let display_name = if form.fields.name.trim().is_empty() {
             form.key.file_name.as_str()
         } else {
@@ -858,7 +861,7 @@ impl AppModel {
             .width(Length::Fill);
 
         let header = widget::row::with_capacity(2)
-            .push(widget::icon::from_name(icon_name).size(48))
+            .push(app_icon(&form.fields.icon, 48))
             .push(meta)
             .spacing(space.space_s)
             .align_y(Alignment::Center)
@@ -1085,13 +1088,104 @@ impl AppModel {
     }
 }
 
-fn usable_icon_name<'a>(icon: &'a str, fallback: &'a str) -> &'a str {
-    let trimmed = icon.trim();
-    if trimmed.is_empty() || trimmed.contains('/') {
-        fallback
+/// Build an icon widget from a desktop entry's `Icon` value.
+///
+/// The value can be an image path, a `file://` URI, or an icon theme name.
+/// PNG, JPEG, GIF, WebP, TIFF, BMP, ICO, and SVG files are supported.
+fn app_icon(icon: &str, size: u16) -> Element<'static, Message> {
+    if let Some(handle) = cached_icon_handle(icon) {
+        widget::icon::icon(handle).size(size).into()
     } else {
-        trimmed
+        fallback_icon(size)
     }
+}
+
+/// Cache resolved icon handles so icon theme and file lookups do not run on
+/// every redraw.
+fn cached_icon_handle(icon: &str) -> Option<Handle> {
+    let trimmed = icon.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut cache = ICON_CACHE.lock().expect("icon cache lock");
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some(cached) = cache.get(trimmed) {
+        return cached.clone();
+    }
+
+    let resolved = resolve_icon_handle(trimmed);
+    cache.insert(trimmed.to_owned(), resolved.clone());
+    resolved
+}
+
+fn resolve_icon_handle(icon: &str) -> Option<Handle> {
+    if let Some(path) = icon_path(icon) {
+        if is_renderable_icon_file(&path) {
+            return Some(widget::icon::from_path(path));
+        }
+        return None;
+    }
+
+    let named = widget::icon::from_name(icon);
+    if named.clone().path().is_none() {
+        return None;
+    }
+    Some(named.handle())
+}
+
+fn fallback_icon(size: u16) -> Element<'static, Message> {
+    widget::icon::from_name(FALLBACK_APP_ICON).size(size).into()
+}
+
+fn icon_path(icon: &str) -> Option<PathBuf> {
+    if let Some(uri_path) = icon.strip_prefix("file://") {
+        return Some(PathBuf::from(percent_decode(uri_path)));
+    }
+    if let Some(home_path) = icon.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")?;
+        return Some(PathBuf::from(home).join(home_path));
+    }
+    if icon.starts_with('/') {
+        return Some(PathBuf::from(icon));
+    }
+    None
+}
+
+fn is_renderable_icon_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
+    {
+        return true;
+    }
+
+    image::ImageReader::open(path)
+        .and_then(image::ImageReader::with_guessed_format)
+        .is_ok_and(|reader| reader.format().is_some())
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16)
+        {
+            decoded.push(byte);
+            index += 3;
+            continue;
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 fn source_caption(
