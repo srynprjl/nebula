@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshot.png" width="860" alt="App Menu Editor window">
+  <img src="docs/new_ss.png" width="860" alt="App Menu Editor window">
 </p>
 
 ## What it does
