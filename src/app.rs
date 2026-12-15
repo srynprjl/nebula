@@ -17,6 +17,9 @@ use std::cmp::Ordering;
 const APP_ID: &str = "dev.sysnefo.Nebula";
 const APP_ICON: &[u8] = include_bytes!("../resources/dev.sysnefo.Nebula.svg");
 const WINDOW_TITLE: &str = "Nebula";
+/// Config version and key for the saved “Hidden apps last” choice.
+const CONFIG_VERSION: u64 = 1;
+const GROUP_HIDDEN_KEY: &str = "group_hidden_apps";
 const SIDEBAR_WIDTH: f32 = 350.0;
 const FALLBACK_APP_ICON: &str = "application-x-executable-symbolic";
 
@@ -307,8 +310,11 @@ pub struct AppModel {
     selected: Option<EntryKey>,
     form: Option<Form>,
     query: String,
-    /// Move hidden entries after visible entries. On by default.
+    /// Move hidden entries after visible entries.
+    /// Saved between launches. On by default the first time.
     group_hidden_apps: bool,
+    /// Settings store for the saved choices. None if it cannot be opened.
+    config: Option<cosmic::cosmic_config::Config>,
     sort_mode: SortMode,
     /// Edit drafts kept when the user switches away. Empty after a save.
     drafts: HashMap<EntryKey, Form>,
@@ -377,6 +383,15 @@ impl cosmic::Application for AppModel {
             Some(Status::error(scan.warnings.join(" ")))
         };
 
+        let config = load_config();
+        let group_hidden_apps = config
+            .as_ref()
+            .and_then(|config| {
+                use cosmic::cosmic_config::ConfigGet;
+                config.get::<bool>(GROUP_HIDDEN_KEY).ok()
+            })
+            .unwrap_or(true);
+
         let mut app = AppModel {
             core,
             nav,
@@ -388,7 +403,8 @@ impl cosmic::Application for AppModel {
             selected: None,
             form: None,
             query: String::new(),
-            group_hidden_apps: true,
+            group_hidden_apps,
+            config,
             sort_mode: SortMode::NameAsc,
             drafts: HashMap::new(),
             confirm_close: false,
@@ -497,6 +513,10 @@ impl cosmic::Application for AppModel {
             }
             Message::GroupHiddenApps(group) => {
                 self.group_hidden_apps = group;
+                if let Some(config) = &self.config {
+                    use cosmic::cosmic_config::ConfigSet;
+                    let _ = config.set(GROUP_HIDDEN_KEY, group);
+                }
             }
             Message::Refresh => self.refresh(true),
             Message::Select(key) => self.select(key),
@@ -1863,6 +1883,11 @@ fn field_column<'a>(
         .into()
 }
 
+/// Open the settings store. Fall back to on if it cannot be opened.
+fn load_config() -> Option<cosmic::cosmic_config::Config> {
+    cosmic::cosmic_config::Config::new(APP_ID, CONFIG_VERSION).ok()
+}
+
 /// Window size settings for the main editor window.
 pub fn window_size() -> Size {
     Size::new(1180.0, 780.0)
@@ -1914,6 +1939,41 @@ mod hidden_group_tests {
         assert_eq!(entries[0].file_name, "beta.desktop");
         order_entries(&mut entries, SortMode::FileNameAsc, false);
         assert_eq!(entries[0].file_name, "alpha.desktop");
+    }
+
+    #[test]
+    fn hidden_choice_defaults_true_and_round_trips() {
+        use cosmic::cosmic_config::{Config, ConfigGet, ConfigSet};
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "nebula-config-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = Config::with_custom_path(APP_ID, CONFIG_VERSION, root.clone()).unwrap();
+
+        // First run: no saved value, so the choice is on.
+        let missing = config.get::<bool>(GROUP_HIDDEN_KEY);
+        assert!(missing.is_err());
+        assert!(missing.unwrap_or(true));
+
+        config.set(GROUP_HIDDEN_KEY, false).unwrap();
+        let saved = Config::with_custom_path(APP_ID, CONFIG_VERSION, root.clone())
+            .unwrap()
+            .get::<bool>(GROUP_HIDDEN_KEY)
+            .unwrap();
+        assert!(!saved);
+
+        config.set(GROUP_HIDDEN_KEY, true).unwrap();
+        let saved = Config::with_custom_path(APP_ID, CONFIG_VERSION, root.clone())
+            .unwrap()
+            .get::<bool>(GROUP_HIDDEN_KEY)
+            .unwrap();
+        assert!(saved);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn test_entry(file_name: &str, hidden: bool) -> DesktopEntry {

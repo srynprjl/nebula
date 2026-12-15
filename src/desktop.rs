@@ -628,10 +628,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!(
-            "nebula-{label}-{}-{unique}",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("nebula-{label}-{}-{unique}", std::process::id()))
     }
 
     #[test]
