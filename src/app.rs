@@ -172,8 +172,6 @@ pub enum Message {
     CancelDelete,
     GoTo(Page),
     LaunchUrl(String),
-    HideTile(EntryKey),
-    ShowTile(EntryKey),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -671,36 +669,6 @@ impl cosmic::Application for AppModel {
                 self.confirm_delete = false;
             }
             Message::GoTo(page) => return self.switch_page(page),
-            Message::HideTile(key) => {
-                if self.load_entry(key.clone()) {
-                    let mut name = key.file_name.clone();
-                    if let Some(form) = &mut self.form {
-                        form.fields.set_visible(false);
-                        if !form.fields.name.trim().is_empty() {
-                            name = form.fields.name.clone();
-                        }
-                    }
-                    self.status = Some(Status::info(format!(
-                        "{name} will hide from the menu after Save."
-                    )));
-                    self.sync_draft();
-                }
-            }
-            Message::ShowTile(key) => {
-                if self.load_entry(key.clone()) {
-                    let mut name = key.file_name.clone();
-                    if let Some(form) = &mut self.form {
-                        form.fields.set_visible(true);
-                        if !form.fields.name.trim().is_empty() {
-                            name = form.fields.name.clone();
-                        }
-                    }
-                    self.status = Some(Status::info(format!(
-                        "{name} will show in the menu after Save."
-                    )));
-                    self.sync_draft();
-                }
-            }
             Message::LaunchUrl(url) => {
                 if let Err(error) = open::that_detached(&url) {
                     self.status = Some(Status::error(format!("Could not open link: {error}")));
@@ -1392,17 +1360,6 @@ impl AppModel {
                     badges = badges.push(badge_icon("emblem-ok-symbolic", "Unsaved changes"));
                 }
 
-                // The button sits outside the tile button. A button inside
-                // a button does not get the click.
-                let hide_or_show = if visible {
-                    widget::button::text("Hide from menu")
-                        .on_press(Message::HideTile(key.clone()))
-                        .tooltip("Hide from the application menu (NoDisplay=true). Save to keep.")
-                } else {
-                    widget::button::text("Show in menu")
-                        .on_press(Message::ShowTile(key.clone()))
-                        .tooltip("Show in the application menu (NoDisplay=false). Save to keep.")
-                };
                 let cell = widget::column::with_capacity(3)
                     .push(app_icon(&entry.fields.icon, 42))
                     .push(
@@ -1419,13 +1376,7 @@ impl AppModel {
                     .selected(selected)
                     .padding(space.space_xs)
                     .width(Length::Fill);
-                let cell_column = widget::column::with_capacity(2)
-                    .push(tile)
-                    .push(hide_or_show)
-                    .spacing(2)
-                    .align_x(Horizontal::Center)
-                    .width(Length::Fill);
-                row = row.push(cell_column);
+                row = row.push(tile);
             }
 
             for _ in chunk.len()..GRID_COLUMNS {
@@ -1714,11 +1665,14 @@ impl AppModel {
                     .on_input(|value| Message::Field(Field::Keywords, value)),
             ))
             .add(
-                widget::settings::item::builder("Show in application menu")
+                widget::settings::item::builder("Hide app")
                     .description(
-                        "On: shown in the application menu. Off: hidden. This sets NoDisplay=true and the app leaves the menu. Save to keep.",
+                        "On: hide this app from the application menu. This sets NoDisplay=true. Off: show it in the menu. Save to keep the change.",
                     )
-                    .control(widget::toggler(form.fields.visible()).on_toggle(Message::SetVisible)),
+                    .control(
+                        widget::toggler(!form.fields.visible())
+                            .on_toggle(|hide| Message::SetVisible(!hide)),
+                    ),
             );
 
         let launch = widget::settings::section::<Message>()

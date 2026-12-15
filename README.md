@@ -53,7 +53,7 @@ You can change:
 - Keywords
 - Command
 - Working directory
-- Show in application menu
+- Hide app (NoDisplay)
 - Run in terminal
 
 You can also delete a local file. The app asks you to confirm before it deletes a local file.
