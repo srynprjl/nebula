@@ -183,6 +183,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "app-menu-editor"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "libcosmic",
+ "open",
+]
+
+[[package]]
 name = "apply"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -963,15 +972,6 @@ dependencies = [
  "tracing",
  "which",
  "zbus 6.6.0",
-]
-
-[[package]]
-name = "cosmic-menu-editor"
-version = "0.1.0"
-dependencies = [
- "image",
- "libcosmic",
- "open",
 ]
 
 [[package]]

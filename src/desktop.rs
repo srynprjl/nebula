@@ -629,7 +629,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "cosmic-menu-editor-{label}-{}-{unique}",
+            "app-menu-editor-{label}-{}-{unique}",
             std::process::id()
         ))
     }

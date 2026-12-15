@@ -13,9 +13,9 @@ use cosmic::widget::icon::Handle;
 
 use crate::desktop::{self, DesktopEntry, EntryFields, EntryKey, Source};
 
-const APP_ID: &str = "dev.sysnefo.CosmicMenuEditor";
-const APP_ICON: &[u8] = include_bytes!("../resources/dev.sysnefo.CosmicMenuEditor.svg");
-const WINDOW_TITLE: &str = "COSMIC Menu Editor";
+const APP_ID: &str = "dev.sysnefo.AppMenuEditor";
+const APP_ICON: &[u8] = include_bytes!("../resources/dev.sysnefo.AppMenuEditor.svg");
+const WINDOW_TITLE: &str = "App Menu Editor";
 const SIDEBAR_WIDTH: f32 = 350.0;
 const FALLBACK_APP_ICON: &str = "application-x-executable-symbolic";
 
@@ -241,7 +241,7 @@ impl cosmic::Application for AppModel {
 
         let about = About::default()
             .name(WINDOW_TITLE)
-            .comments("Edit application menu entries for the COSMIC desktop.")
+            .comments("Edit application menu entries.")
             .icon(widget::icon::from_svg_bytes(APP_ICON))
             .version(env!("CARGO_PKG_VERSION"))
             .license("MIT")

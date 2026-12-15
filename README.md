@@ -1,27 +1,27 @@
 <p align="center">
-  <img src="docs/icons/app-128.png" width="112" height="112" alt="COSMIC Menu Editor icon">
+  <img src="docs/icons/app-128.png" width="112" height="112" alt="App Menu Editor icon">
 </p>
 
-<h1 align="center">COSMIC Menu Editor</h1>
+<h1 align="center">App Menu Editor</h1>
 
 <p align="center">
-  A fast desktop-entry editor for the COSMIC desktop.
+  A fast desktop-entry editor for Linux.
 </p>
 
 <p align="center">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-dea584?logo=rust&logoColor=white">
-  <img alt="COSMIC" src="https://img.shields.io/badge/libcosmic-native-5294e2">
+  <img alt="Toolkit" src="https://img.shields.io/badge/libcosmic-native-5294e2">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux-lightgrey?logo=linux&logoColor=white">
 </p>
 
 <p align="center">
-  <img src="docs/screenshot.png" width="860" alt="COSMIC Menu Editor window">
+  <img src="docs/screenshot.png" width="860" alt="App Menu Editor window">
 </p>
 
 ## What it does
 
-COSMIC Menu Editor helps you fix and tune application menu entries without editing text files by hand.
+App Menu Editor helps you fix and tune application menu entries without editing text files by hand.
 
 It reads entries from both system and user application folders:
 
@@ -38,7 +38,7 @@ You can search entries, open one entry, change its fields, and save your changes
 - **Safe saving** — Local files are saved atomically. Read-only system files become local overrides.
 - **Preserved file content** — Comments, localized names, extra actions, and unknown keys stay in the file.
 - **Icon support** — Theme icons and image paths work. PNG, JPEG, GIF, WebP, TIFF, BMP, ICO, and SVG files are supported.
-- **COSMIC look** — The app uses libcosmic, so it follows your COSMIC theme and accent colors.
+- **Native look** — The app uses libcosmic, so it follows your desktop theme and accent colors.
 - **Smooth rendering** — Icon handles are cached, so the grid does not reread icon files on every redraw.
 
 ## Edit fields
@@ -63,8 +63,8 @@ You can also delete a local file. The app asks you to confirm before it deletes 
 You need Rust. Then run:
 
 ```bash
-git clone https://github.com/sysnefo/cosmic-menu-editor.git
-cd cosmic-menu-editor
+git clone https://github.com/sysnefo/app-menu-editor.git
+cd app-menu-editor
 cargo run
 ```
 
@@ -72,7 +72,7 @@ For a release build:
 
 ```bash
 cargo build --release
-./target/release/cosmic-menu-editor
+./target/release/app-menu-editor
 ```
 
 ## Desktop file
@@ -80,10 +80,10 @@ cargo build --release
 A sample desktop file is in `resources/`.
 
 ```bash
-install -Dm644 resources/dev.sysnefo.CosmicMenuEditor.desktop \
-  ~/.local/share/applications/dev.sysnefo.CosmicMenuEditor.desktop
-install -Dm644 resources/dev.sysnefo.CosmicMenuEditor.svg \
-  ~/.local/share/icons/hicolor/scalable/apps/dev.sysnefo.CosmicMenuEditor.svg
+install -Dm644 resources/dev.sysnefo.AppMenuEditor.desktop \
+  ~/.local/share/applications/dev.sysnefo.AppMenuEditor.desktop
+install -Dm644 resources/dev.sysnefo.AppMenuEditor.svg \
+  ~/.local/share/icons/hicolor/scalable/apps/dev.sysnefo.AppMenuEditor.svg
 ```
 
 ## How saving works
@@ -117,7 +117,7 @@ cargo run
 
 ```text
 src/
-  app.rs      COSMIC interface and editor logic
+  app.rs      interface and editor logic
   desktop.rs  Desktop-entry reading, writing, and tests
   main.rs     App startup
 resources/    Desktop file and app icon

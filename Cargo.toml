@@ -1,9 +1,9 @@
 [package]
-name = "cosmic-menu-editor"
+name = "app-menu-editor"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Application menu editor for the COSMIC desktop"
+description = "Application menu editor"
 
 [dependencies]
 # Enables these image codecs for icons loaded through libcosmic/iced.
