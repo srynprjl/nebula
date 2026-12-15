@@ -29,15 +29,29 @@ impl Source {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntryFields {
     pub entry_type: String,
+    /// Desktop Entry Specification version, e.g. "1.1". Empty = absent.
+    pub version: String,
     pub name: String,
     pub generic_name: String,
     pub comment: String,
+    /// `OnlyShowIn`. Empty = absent.
+    pub only_show_in: String,
+    /// `NotShowIn`. Empty = absent. The spec allows only one of the two.
+    pub not_show_in: String,
+    pub dbus_activatable: bool,
+    /// `TryExec`. Empty = absent.
+    pub try_exec: String,
     pub exec: String,
     pub icon: String,
     pub categories: String,
     pub keywords: String,
+    pub mime_type: String,
+    pub actions: String,
     pub working_dir: String,
     pub terminal: bool,
+    pub startup_notify: bool,
+    /// `StartupWMClass`. Empty = absent.
+    pub startup_wm_class: String,
     pub no_display: bool,
     pub hidden: bool,
 }
@@ -46,15 +60,24 @@ impl Default for EntryFields {
     fn default() -> Self {
         Self {
             entry_type: String::new(),
+            version: String::new(),
             name: String::new(),
             generic_name: String::new(),
             comment: String::new(),
+            only_show_in: String::new(),
+            not_show_in: String::new(),
+            dbus_activatable: false,
+            try_exec: String::new(),
             exec: String::new(),
             icon: String::new(),
             categories: String::new(),
             keywords: String::new(),
+            mime_type: String::new(),
+            actions: String::new(),
             working_dir: String::new(),
             terminal: false,
+            startup_notify: false,
+            startup_wm_class: String::new(),
             no_display: false,
             hidden: false,
         }
@@ -274,6 +297,8 @@ pub fn matches_query(entry: &DesktopEntry, query: &str) -> bool {
         fields.icon.as_str(),
         fields.categories.as_str(),
         fields.keywords.as_str(),
+        fields.mime_type.as_str(),
+        fields.try_exec.as_str(),
         entry.file_name.as_str(),
     ]
     .into_iter()
@@ -303,6 +328,7 @@ pub fn parse_fields(raw: &str) -> Option<EntryFields> {
         };
         match key.trim() {
             "Type" => fields.entry_type = value.trim().to_owned(),
+            "Version" => fields.version = value.trim().to_owned(),
             "Name" => fields.name = decode_string(value),
             "GenericName" => fields.generic_name = decode_string(value),
             "Comment" => fields.comment = decode_string(value),
@@ -313,6 +339,16 @@ pub fn parse_fields(raw: &str) -> Option<EntryFields> {
             "Categories" => fields.categories = value.to_owned(),
             "Keywords" => fields.keywords = value.to_owned(),
             "Path" => fields.working_dir = decode_string(value),
+            "OnlyShowIn" => fields.only_show_in = value.to_owned(),
+            "NotShowIn" => fields.not_show_in = value.to_owned(),
+            "DBusActivatable" => {
+                fields.dbus_activatable = value.trim().eq_ignore_ascii_case("true")
+            }
+            "TryExec" => fields.try_exec = decode_string(value),
+            "MimeType" => fields.mime_type = value.to_owned(),
+            "Actions" => fields.actions = value.to_owned(),
+            "StartupNotify" => fields.startup_notify = value.trim().eq_ignore_ascii_case("true"),
+            "StartupWMClass" => fields.startup_wm_class = decode_string(value),
             "Terminal" => fields.terminal = value.trim().eq_ignore_ascii_case("true"),
             "NoDisplay" => fields.no_display = value.trim().eq_ignore_ascii_case("true"),
             "Hidden" => fields.hidden = value.trim().eq_ignore_ascii_case("true"),
@@ -342,14 +378,32 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
     update_string!(name, "Name");
     update_string!(generic_name, "GenericName");
     update_string!(comment, "Comment");
+    update_string!(version, "Version");
+    update_string!(try_exec, "TryExec");
     update_string!(exec, "Exec");
     update_string!(icon, "Icon");
     update_string!(categories, "Categories");
     update_string!(keywords, "Keywords");
+    update_string!(mime_type, "MimeType");
+    update_string!(actions, "Actions");
     update_string!(working_dir, "Path");
+    update_string!(startup_wm_class, "StartupWMClass");
+    update_string!(only_show_in, "OnlyShowIn");
+    update_string!(not_show_in, "NotShowIn");
 
     if new.terminal != old.terminal {
         pending.push(("Terminal", bool_value(new.terminal).to_owned()));
+    }
+
+    if new.dbus_activatable != old.dbus_activatable {
+        pending.push((
+            "DBusActivatable",
+            bool_value(new.dbus_activatable).to_owned(),
+        ));
+    }
+
+    if new.startup_notify != old.startup_notify {
+        pending.push(("StartupNotify", bool_value(new.startup_notify).to_owned()));
     }
 
     if new.no_display != old.no_display || new.hidden != old.hidden {
@@ -636,6 +690,31 @@ mod tests {
         assert!(!fields.visible());
         assert!(fields.no_display);
         assert!(fields.hidden);
+    }
+
+    #[test]
+    fn spec_1_1_keys_round_trip() {
+        let raw = "[Desktop Entry]\nType=Application\nVersion=1.1\nName=App\nExec=app\nTryExec=app-bin\nMimeType=text/plain;\nActions=NewWindow;\nOnlyShowIn=COSMIC;\nDBusActivatable=true\nStartupNotify=true\nStartupWMClass=AppClass\n\n[Desktop Action NewWindow]\nName=New Window\nExec=app --new\n";
+        let old = parse_fields(raw).unwrap();
+        assert_eq!(old.version, "1.1");
+        assert_eq!(old.try_exec, "app-bin");
+        assert_eq!(old.mime_type, "text/plain;");
+        assert_eq!(old.actions, "NewWindow;");
+        assert_eq!(old.only_show_in, "COSMIC;");
+        assert!(old.dbus_activatable);
+        assert!(old.startup_notify);
+        assert_eq!(old.startup_wm_class, "AppClass");
+        let mut new = old.clone();
+        new.dbus_activatable = false;
+        new.startup_notify = false;
+        new.version = "1.1".to_owned();
+        new.mime_type = "image/png;".to_owned();
+        let rendered = render_fields(raw, &old, &new);
+        assert!(rendered.contains("\nDBusActivatable=false\n"));
+        assert!(rendered.contains("\nStartupNotify=false\n"));
+        assert!(rendered.contains("\nMimeType=image/png;\n"));
+        assert!(rendered.contains("[Desktop Action NewWindow]\nName=New Window\nExec=app --new\n"));
+        assert_eq!(parse_fields(&rendered).unwrap(), new);
     }
 
     #[test]

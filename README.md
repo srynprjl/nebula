@@ -49,12 +49,22 @@ You can change:
 - Generic name
 - Comment
 - Icon
+- Spec version
 - Categories
 - Keywords
+- MIME types
+- Actions (list only; the [Desktop Action] groups stay in the file)
+- Only show in / Not show in
 - Command
+- Test command (TryExec)
 - Working directory
 - Hide app (NoDisplay)
 - Run in terminal
+- Start with D-Bus
+- Startup warning
+- Window class (StartupWMClass)
+
+The editor follows the freedesktop.org Desktop Entry Specification 1.1 (https://specifications.freedesktop.org/desktop-entry/1.1/). It keeps `Type=Application`, so it does not edit Link or Directory entries.
 
 You can also delete a local file. The app asks you to confirm before it deletes a local file.
 

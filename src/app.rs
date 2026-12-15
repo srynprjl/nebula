@@ -69,10 +69,17 @@ pub enum Field {
     Name,
     GenericName,
     Comment,
+    Version,
     Exec,
+    TryExec,
     Icon,
     Categories,
     Keywords,
+    MimeType,
+    Actions,
+    OnlyShowIn,
+    NotShowIn,
+    StartupWMClass,
     WorkingDir,
 }
 
@@ -164,6 +171,8 @@ pub enum Message {
     Field(Field, String),
     SetVisible(bool),
     SetTerminal(bool),
+    SetDBusActivatable(bool),
+    SetStartupNotify(bool),
     Save,
     SaveLocal,
     NewApp,
@@ -311,10 +320,17 @@ impl Form {
             Field::Name => self.fields.name = value,
             Field::GenericName => self.fields.generic_name = value,
             Field::Comment => self.fields.comment = value,
+            Field::Version => self.fields.version = value,
             Field::Exec => self.fields.exec = value,
+            Field::TryExec => self.fields.try_exec = value,
             Field::Icon => self.fields.icon = value,
             Field::Categories => self.fields.categories = value,
             Field::Keywords => self.fields.keywords = value,
+            Field::MimeType => self.fields.mime_type = value,
+            Field::Actions => self.fields.actions = value,
+            Field::OnlyShowIn => self.fields.only_show_in = value,
+            Field::NotShowIn => self.fields.not_show_in = value,
+            Field::StartupWMClass => self.fields.startup_wm_class = value,
             Field::WorkingDir => self.fields.working_dir = value,
         }
     }
@@ -587,6 +603,22 @@ impl cosmic::Application for AppModel {
             Message::SetVisible(visible) => {
                 if let Some(form) = &mut self.form {
                     form.fields.set_visible(visible);
+                    self.status = None;
+                    self.confirm_delete = false;
+                }
+                self.sync_draft();
+            }
+            Message::SetDBusActivatable(value) => {
+                if let Some(form) = &mut self.form {
+                    form.fields.dbus_activatable = value;
+                    self.status = None;
+                    self.confirm_delete = false;
+                }
+                self.sync_draft();
+            }
+            Message::SetStartupNotify(value) => {
+                if let Some(form) = &mut self.form {
+                    form.fields.startup_notify = value;
                     self.status = None;
                     self.confirm_delete = false;
                 }
@@ -1042,6 +1074,13 @@ impl AppModel {
         }
         if form.is_new && (form.fields.exec.contains('\n') || form.fields.exec.contains('\r')) {
             return Err("Command must be a single line. Changes were not saved.".to_owned());
+        }
+        // The spec allows only one of OnlyShowIn and NotShowIn.
+        if !form.fields.only_show_in.trim().is_empty() && !form.fields.not_show_in.trim().is_empty()
+        {
+            return Err(
+                "Use Only show in or Not show in, not both. Changes were not saved.".to_owned(),
+            );
         }
         let content = desktop::render_fields(&form.raw, &form.original, &form.fields);
         let save_local = force_local || form.key.source == Source::Local;
@@ -1670,6 +1709,12 @@ impl AppModel {
                 Some("An icon theme name or a path to an image file."),
                 widget::text_input::text_input("Icon name", &form.fields.icon)
                     .on_input(|value| Message::Field(Field::Icon, value)),
+            ))
+            .add(field_column(
+                "Spec version",
+                Some("Desktop Entry Specification version this file follows, for example 1.1. Leave empty to omit it."),
+                widget::text_input::text_input("Optional, for example 1.1", &form.fields.version)
+                    .on_input(|value| Message::Field(Field::Version, value)),
             ));
 
         let menu = widget::settings::section::<Message>()
@@ -1685,6 +1730,30 @@ impl AppModel {
                 Some("Extra search words, separated by semicolons."),
                 widget::text_input::text_input("keyword;another;", &form.fields.keywords)
                     .on_input(|value| Message::Field(Field::Keywords, value)),
+            ))
+            .add(field_column(
+                "MIME types",
+                Some("File types this app can open, separated by semicolons, for example text/plain;"),
+                widget::text_input::text_input("text/plain;image/png;", &form.fields.mime_type)
+                    .on_input(|value| Message::Field(Field::MimeType, value)),
+            ))
+            .add(field_column(
+                "Actions",
+                Some("Action names, separated by semicolons. Each action needs a [Desktop Action name] group in the file. You can keep or edit this list here."),
+                widget::text_input::text_input("NewWindow;OpenFolder;", &form.fields.actions)
+                    .on_input(|value| Message::Field(Field::Actions, value)),
+            ))
+            .add(field_column(
+                "Only show in",
+                Some("Show only in these desktops, separated by semicolons, for example COSMIC;. Leave empty if you do not use it. Use this or Not show in, not both."),
+                widget::text_input::text_input("COSMIC;", &form.fields.only_show_in)
+                    .on_input(|value| Message::Field(Field::OnlyShowIn, value)),
+            ))
+            .add(field_column(
+                "Not show in",
+                Some("Hide in these desktops, separated by semicolons, for example GNOME;. Leave empty if you do not use it. Use this or Only show in, not both."),
+                widget::text_input::text_input("GNOME;", &form.fields.not_show_in)
+                    .on_input(|value| Message::Field(Field::NotShowIn, value)),
             ))
             .add(
                 widget::settings::item::builder("Hide app")
@@ -1706,6 +1775,12 @@ impl AppModel {
                     .on_input(|value| Message::Field(Field::Exec, value)),
             ))
             .add(field_column(
+                "Test command",
+                Some("Optional path or name of the program. The menu shows this app only if the program exists."),
+                widget::text_input::text_input("Optional", &form.fields.try_exec)
+                    .on_input(|value| Message::Field(Field::TryExec, value)),
+            ))
+            .add(field_column(
                 "Working directory",
                 Some("Optional directory to start the application in."),
                 widget::text_input::text_input("Optional", &form.fields.working_dir)
@@ -1715,7 +1790,29 @@ impl AppModel {
                 widget::settings::item::builder("Run in terminal")
                     .description("Open a terminal window when this application starts.")
                     .control(widget::toggler(form.fields.terminal).on_toggle(Message::SetTerminal)),
-            );
+            )
+            .add(
+                widget::settings::item::builder("Start with D-Bus")
+                    .description("Let the system start this app with D-Bus. The Command line is still kept for other systems.")
+                    .control(
+                        widget::toggler(form.fields.dbus_activatable)
+                            .on_toggle(Message::SetDBusActivatable),
+                    ),
+            )
+            .add(
+                widget::settings::item::builder("Startup warning")
+                    .description("Know that the app shows a start icon while it starts.")
+                    .control(
+                        widget::toggler(form.fields.startup_notify)
+                            .on_toggle(Message::SetStartupNotify),
+                    ),
+            )
+            .add(field_column(
+                "Window class",
+                Some("Optional window class name for the start icon."),
+                widget::text_input::text_input("Optional", &form.fields.startup_wm_class)
+                    .on_input(|value| Message::Field(Field::StartupWMClass, value)),
+            ));
 
         let mut column = widget::column::with_capacity(4)
             .push(identity)
