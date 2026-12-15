@@ -22,6 +22,17 @@ const WINDOW_TITLE: &str = "Nebula";
 const CONFIG_VERSION: u64 = 1;
 const GROUP_HIDDEN_KEY: &str = "group_hidden_apps";
 const SIDEBAR_WIDTH: f32 = 350.0;
+// One fixed size for every grid tile. The sidebar text area is
+// SIDEBAR_WIDTH minus the panel padding (space_m = 16 on each side):
+// 318. Three tiles plus two gaps of 8 fill it: 3 * 100 + 2 * 8 = 316.
+// A fixed width stops a long name from stretching its tile.
+const GRID_COLUMNS: usize = 3;
+const TILE_WIDTH: f32 = 100.0;
+// Icon 42 + name 2 lines * 17 + badges 12 + spacing 3 * 2 = 104.
+// The button adds its own padding, so the total tile height is
+// TILE_HEIGHT + 2 * space_xs (8) = 120. A fixed height stops a
+// one-line name from making a shorter tile than a two-line name.
+const TILE_HEIGHT: f32 = 104.0;
 const FALLBACK_APP_ICON: &str = "application-x-executable-symbolic";
 
 static ICON_CACHE: Mutex<Option<HashMap<String, Option<Handle>>>> = Mutex::new(None);
@@ -1312,13 +1323,11 @@ impl AppModel {
             .push(hidden_toggle)
             .align_y(Alignment::Center)
             .width(Length::Fill);
-        // The sidebar is a fixed 350px wide panel. Tiles fill the row
-        // width instead of using a fixed cell width. Fixed cells plus
-        // row gaps and button padding are wider than the panel text
-        // area, so the third column was clipped on the right.
-        // Each row pads itself to GRID_COLUMNS cells so a partial last
-        // row keeps the same column positions.
-        const GRID_COLUMNS: usize = 3;
+        // The sidebar is a fixed 350px wide panel. Each tile has one
+        // fixed size (TILE_WIDTH x TILE_HEIGHT), so every tile is the
+        // same size. Long names wrap to at most two lines and then cut
+        // off with an ellipsis. Each row pads itself to GRID_COLUMNS
+        // cells so a partial last row keeps the same column positions.
         let mut grid = widget::column::with_capacity(entries.len() / GRID_COLUMNS + 1)
             .spacing(space.space_xs)
             .width(Length::Fill);
@@ -1364,23 +1373,36 @@ impl AppModel {
                     .push(app_icon(&entry.fields.icon, 42))
                     .push(
                         widget::text::caption(entry.display_name())
+                            .width(Length::Fill)
+                            .height(Length::Fixed(34.0))
                             .align_x(Horizontal::Center)
-                            .width(Length::Fill),
+                            .align_y(Vertical::Top)
+                            // Off: the name wraps. On: extra lines cut off.
+                            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                            .ellipsize(cosmic::iced::widget::text::Ellipsize::End(
+                                cosmic::iced::advanced::text::EllipsizeHeightLimit::Lines(2),
+                            )),
                     )
                     .push(badges)
                     .spacing(2)
                     .align_x(Horizontal::Center)
-                    .width(Length::Fill);
+                    .width(Length::Fill)
+                    .height(Length::Fixed(TILE_HEIGHT));
                 let tile = widget::button::custom(cell)
                     .on_press(Message::Select(key.clone()))
                     .selected(selected)
                     .padding(space.space_xs)
-                    .width(Length::Fill);
+                    .width(Length::Fixed(TILE_WIDTH))
+                    .height(Length::Fixed(TILE_HEIGHT + 16.0));
                 row = row.push(tile);
             }
 
             for _ in chunk.len()..GRID_COLUMNS {
-                row = row.push(widget::space::horizontal().width(Length::Fill));
+                row = row.push(
+                    widget::space::horizontal()
+                        .width(Length::Fixed(TILE_WIDTH))
+                        .height(Length::Fixed(TILE_HEIGHT + 16.0)),
+                );
             }
 
             grid = grid.push(row);
