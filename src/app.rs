@@ -1,0 +1,1147 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+
+use cosmic::Application;
+use cosmic::app::Core;
+use cosmic::iced::alignment::{Horizontal, Vertical};
+use cosmic::iced::{Alignment, Length, Size};
+use cosmic::prelude::*;
+use cosmic::widget::{self, about::About, icon, menu, nav_bar};
+
+use crate::desktop::{self, DesktopEntry, EntryFields, EntryKey, Source};
+
+const APP_ID: &str = "dev.sysnefo.CosmicMenuEditor";
+const APP_ICON: &[u8] = include_bytes!("../resources/dev.sysnefo.CosmicMenuEditor.svg");
+const WINDOW_TITLE: &str = "COSMIC Menu Editor";
+const SIDEBAR_WIDTH: f32 = 350.0;
+const FALLBACK_APP_ICON: &str = "application-x-executable-symbolic";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    All,
+    System,
+    Local,
+    About,
+}
+
+impl Page {
+    fn title(self) -> &'static str {
+        match self {
+            Self::All => "Applications",
+            Self::System => "System entries",
+            Self::Local => "Local entries",
+            Self::About => "About",
+        }
+    }
+
+    fn source(self) -> Option<Source> {
+        match self {
+            Self::System => Some(Source::System),
+            Self::Local => Some(Source::Local),
+            Self::All | Self::About => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Field {
+    Name,
+    GenericName,
+    Comment,
+    Exec,
+    Icon,
+    Categories,
+    Keywords,
+    WorkingDir,
+}
+
+#[derive(Clone, Debug)]
+pub enum Message {
+    Search(String),
+    ClearSearch,
+    Refresh,
+    Select(EntryKey),
+    Field(Field, String),
+    SetVisible(bool),
+    SetTerminal(bool),
+    Save,
+    SaveLocal,
+    Revert,
+    Delete,
+    ConfirmDelete,
+    CancelDelete,
+    GoTo(Page),
+    LaunchUrl(String),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MenuAction {
+    Refresh,
+    Save,
+    Revert,
+    ShowAll,
+    ShowSystem,
+    ShowLocal,
+    About,
+}
+
+impl menu::action::MenuAction for MenuAction {
+    type Message = Message;
+
+    fn message(&self) -> Self::Message {
+        match self {
+            Self::Refresh => Message::Refresh,
+            Self::Save => Message::Save,
+            Self::Revert => Message::Revert,
+            Self::ShowAll => Message::GoTo(Page::All),
+            Self::ShowSystem => Message::GoTo(Page::System),
+            Self::ShowLocal => Message::GoTo(Page::Local),
+            Self::About => Message::GoTo(Page::About),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusKind {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+struct Status {
+    kind: StatusKind,
+    text: String,
+}
+
+impl Status {
+    fn info(text: impl Into<String>) -> Self {
+        Self {
+            kind: StatusKind::Info,
+            text: text.into(),
+        }
+    }
+
+    fn success(text: impl Into<String>) -> Self {
+        Self {
+            kind: StatusKind::Success,
+            text: text.into(),
+        }
+    }
+
+    fn error(text: impl Into<String>) -> Self {
+        Self {
+            kind: StatusKind::Error,
+            text: text.into(),
+        }
+    }
+
+    fn icon_name(&self) -> &'static str {
+        match self.kind {
+            StatusKind::Info => "dialog-information-symbolic",
+            StatusKind::Success => "emblem-ok-symbolic",
+            StatusKind::Error => "dialog-error-symbolic",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Form {
+    key: EntryKey,
+    path: std::path::PathBuf,
+    fields: EntryFields,
+    original: EntryFields,
+    raw: String,
+}
+
+impl Form {
+    fn from_entry(entry: &DesktopEntry) -> Self {
+        Self {
+            key: entry.key(),
+            path: entry.path.clone(),
+            fields: entry.fields.clone(),
+            original: entry.fields.clone(),
+            raw: entry.raw.clone(),
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.fields != self.original
+    }
+
+    fn set_field(&mut self, field: Field, value: String) {
+        match field {
+            Field::Name => self.fields.name = value,
+            Field::GenericName => self.fields.generic_name = value,
+            Field::Comment => self.fields.comment = value,
+            Field::Exec => self.fields.exec = value,
+            Field::Icon => self.fields.icon = value,
+            Field::Categories => self.fields.categories = value,
+            Field::Keywords => self.fields.keywords = value,
+            Field::WorkingDir => self.fields.working_dir = value,
+        }
+    }
+}
+
+pub struct AppModel {
+    core: Core,
+    nav: nav_bar::Model,
+    key_binds: HashMap<menu::KeyBind, MenuAction>,
+    about: About,
+    entries: Vec<DesktopEntry>,
+    system_dir: std::path::PathBuf,
+    user_dir: std::path::PathBuf,
+    selected: Option<EntryKey>,
+    form: Option<Form>,
+    query: String,
+    status: Option<Status>,
+    confirm_delete: bool,
+}
+
+impl cosmic::Application for AppModel {
+    type Executor = cosmic::executor::Default;
+    type Flags = ();
+    type Message = Message;
+
+    const APP_ID: &'static str = APP_ID;
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    fn init(core: Core, _flags: Self::Flags) -> (Self, Task<cosmic::Action<Self::Message>>) {
+        let mut nav = nav_bar::Model::builder().text_ellipsize_end().build();
+        nav.insert()
+            .text(Page::All.title())
+            .data::<Page>(Page::All)
+            .icon(icon::from_name("view-app-grid-symbolic"))
+            .activate();
+        nav.insert()
+            .text(Page::System.title())
+            .data::<Page>(Page::System)
+            .icon(icon::from_name("computer-symbolic"));
+        nav.insert()
+            .text(Page::Local.title())
+            .data::<Page>(Page::Local)
+            .icon(icon::from_name("user-home-symbolic"));
+        nav.insert()
+            .text(Page::About.title())
+            .data::<Page>(Page::About)
+            .icon(icon::from_name("help-about-symbolic"));
+        nav.activate_position(0);
+
+        let about = About::default()
+            .name(WINDOW_TITLE)
+            .comments("Edit application menu entries for the COSMIC desktop.")
+            .icon(widget::icon::from_svg_bytes(APP_ICON))
+            .version(env!("CARGO_PKG_VERSION"))
+            .license("MIT")
+            .links([
+                ("libcosmic", "https://github.com/pop-os/libcosmic"),
+                (
+                    "Desktop Entry Specification",
+                    "https://specifications.freedesktop.org/desktop-entry-spec/latest/",
+                ),
+            ]);
+
+        let system_dir = desktop::system_dir();
+        let user_dir = desktop::user_dir();
+        let scan = desktop::scan(&system_dir, &user_dir);
+        let status = if scan.warnings.is_empty() {
+            None
+        } else {
+            Some(Status::error(scan.warnings.join(" ")))
+        };
+
+        let mut app = AppModel {
+            core,
+            nav,
+            key_binds: HashMap::new(),
+            about,
+            entries: scan.entries,
+            system_dir,
+            user_dir,
+            selected: None,
+            form: None,
+            query: String::new(),
+            status,
+            confirm_delete: false,
+        };
+        app.set_header_title(WINDOW_TITLE.to_owned());
+        let command = app.update_title();
+        (app, command)
+    }
+
+    fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
+        let menu_bar = menu::bar(vec![
+            menu::Tree::with_children(
+                menu::root("File").apply(Element::from),
+                menu::items(
+                    &self.key_binds,
+                    vec![
+                        menu::Item::Button("Refresh", None, MenuAction::Refresh),
+                        menu::Item::Button("Save changes", None, MenuAction::Save),
+                        menu::Item::Button("Revert changes", None, MenuAction::Revert),
+                    ],
+                ),
+            ),
+            menu::Tree::with_children(
+                menu::root("View").apply(Element::from),
+                menu::items(
+                    &self.key_binds,
+                    vec![
+                        menu::Item::Button("All applications", None, MenuAction::ShowAll),
+                        menu::Item::Button("System entries", None, MenuAction::ShowSystem),
+                        menu::Item::Button("Local entries", None, MenuAction::ShowLocal),
+                        menu::Item::Button("About", None, MenuAction::About),
+                    ],
+                ),
+            ),
+        ]);
+
+        vec![menu_bar.into()]
+    }
+
+    fn nav_model(&self) -> Option<&nav_bar::Model> {
+        Some(&self.nav)
+    }
+
+    fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<cosmic::Action<Self::Message>> {
+        let previous = self.active_page();
+        self.nav.activate(id);
+        if self.active_page() != previous {
+            self.on_page_changed();
+        }
+        self.update_title()
+    }
+
+    fn view(&self) -> Element<'_, Self::Message> {
+        let page = self.active_page();
+        if page == Page::About {
+            return self.view_about();
+        }
+
+        let sidebar = self.view_sidebar(page);
+        let editor = self.view_editor(page);
+        let space_s = cosmic::theme::spacing().space_s;
+
+        widget::row::with_capacity(2)
+            .push(sidebar)
+            .push(
+                widget::container(editor)
+                    .class(cosmic::theme::Container::Background)
+                    .padding(space_s)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .spacing(cosmic::theme::spacing().space_xxs)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
+        match message {
+            Message::Search(query) => {
+                self.query = query;
+            }
+            Message::ClearSearch => {
+                self.query.clear();
+            }
+            Message::Refresh => self.refresh(true),
+            Message::Select(key) => self.select(key),
+            Message::Field(field, value) => {
+                if let Some(form) = &mut self.form {
+                    form.set_field(field, value);
+                    self.status = None;
+                    self.confirm_delete = false;
+                }
+            }
+            Message::SetVisible(visible) => {
+                if let Some(form) = &mut self.form {
+                    form.fields.set_visible(visible);
+                    self.status = None;
+                    self.confirm_delete = false;
+                }
+            }
+            Message::SetTerminal(terminal) => {
+                if let Some(form) = &mut self.form {
+                    form.fields.terminal = terminal;
+                    self.status = None;
+                    self.confirm_delete = false;
+                }
+            }
+            Message::Save => {
+                self.save(false);
+                return self.update_title();
+            }
+            Message::SaveLocal => {
+                self.save(true);
+                return self.update_title();
+            }
+            Message::Revert => self.revert(),
+            Message::Delete => {
+                if self
+                    .form
+                    .as_ref()
+                    .is_some_and(|form| form.key.source == Source::Local)
+                {
+                    self.confirm_delete = true;
+                    self.status = None;
+                }
+            }
+            Message::ConfirmDelete => self.delete_local(),
+            Message::CancelDelete => {
+                self.confirm_delete = false;
+            }
+            Message::GoTo(page) => return self.switch_page(page),
+            Message::LaunchUrl(url) => {
+                if let Err(error) = open::that_detached(&url) {
+                    self.status = Some(Status::error(format!("Could not open link: {error}")));
+                }
+            }
+        }
+        Task::none()
+    }
+}
+
+impl AppModel {
+    fn active_page(&self) -> Page {
+        self.nav.active_data::<Page>().copied().unwrap_or(Page::All)
+    }
+
+    fn update_title(&mut self) -> Task<cosmic::Action<Message>> {
+        let page = self.active_page();
+        self.set_header_title(WINDOW_TITLE.to_owned());
+        let window_title = format!("{WINDOW_TITLE} — {}", page.title());
+        if let Some(id) = self.core.main_window_id() {
+            self.set_window_title(window_title, id)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn nav_id_for(&self, page: Page) -> Option<nav_bar::Id> {
+        self.nav
+            .iter()
+            .find(|id| self.nav.data::<Page>(*id) == Some(&page))
+    }
+
+    fn switch_page(&mut self, page: Page) -> Task<cosmic::Action<Message>> {
+        if self.active_page() == page {
+            return Task::none();
+        }
+        match self.nav_id_for(page) {
+            Some(id) => self.on_nav_select(id),
+            None => Task::none(),
+        }
+    }
+
+    fn on_page_changed(&mut self) {
+        self.selected = None;
+        self.form = None;
+        self.status = None;
+        self.confirm_delete = false;
+    }
+
+    fn reload_entries(&mut self) {
+        let scan = desktop::scan(&self.system_dir, &self.user_dir);
+        self.entries = scan.entries;
+        if !scan.warnings.is_empty() {
+            self.status = Some(Status::error(scan.warnings.join(" ")));
+        }
+    }
+
+    fn load_entry(&mut self, key: EntryKey) -> bool {
+        let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.key() == key)
+            .cloned()
+        else {
+            return false;
+        };
+        self.form = Some(Form::from_entry(&entry));
+        self.selected = Some(key);
+        true
+    }
+
+    fn select(&mut self, key: EntryKey) {
+        if self.load_entry(key) {
+            self.status = None;
+            self.confirm_delete = false;
+        }
+    }
+
+    fn refresh(&mut self, announce: bool) {
+        let selected = self.selected.clone();
+        let had_warning = !self.system_dir.exists() && !self.user_dir.exists();
+        self.reload_entries();
+        self.confirm_delete = false;
+
+        if let Some(key) = selected
+            && !self.load_entry(key)
+        {
+            self.selected = None;
+            self.form = None;
+            if announce {
+                self.status = Some(Status::info("The selected file no longer exists."));
+            }
+            return;
+        }
+
+        if announce
+            && self
+                .status
+                .as_ref()
+                .is_none_or(|s| s.kind != StatusKind::Error)
+        {
+            let warning = if had_warning {
+                " No application directories were found."
+            } else {
+                ""
+            };
+            self.status = Some(Status::info(format!(
+                "Application list refreshed.{warning}"
+            )));
+        }
+    }
+
+    fn revert(&mut self) {
+        let Some(key) = self.selected.clone() else {
+            return;
+        };
+        self.confirm_delete = false;
+        if self.load_entry(key) {
+            self.status = Some(Status::info("Changes reverted."));
+        }
+    }
+
+    fn save(&mut self, force_local: bool) {
+        let Some(form) = self.form.clone() else {
+            return;
+        };
+
+        if form.fields.name.trim().is_empty() {
+            self.status = Some(Status::error(
+                "Name cannot be empty. Changes were not saved.",
+            ));
+            return;
+        }
+        if form.fields.name.contains('\n') || form.fields.name.contains('\r') {
+            self.status = Some(Status::error(
+                "Name must be a single line. Changes were not saved.",
+            ));
+            return;
+        }
+
+        let content = desktop::render_fields(&form.raw, &form.original, &form.fields);
+        let save_local = force_local || form.key.source == Source::Local;
+
+        if !save_local {
+            let had_local_override = self.entries.iter().any(|entry| {
+                entry.source == Source::Local && entry.file_name == form.key.file_name
+            });
+            match desktop::write_entry(&form.path, &content, false) {
+                Ok(()) => {
+                    self.reload_entries();
+                    self.load_entry(form.key.clone());
+                    self.confirm_delete = false;
+                    let mut message = format!("Saved to {}.", form.path.display());
+                    if had_local_override {
+                        message.push_str(" A local override still takes precedence.");
+                    }
+                    self.status = Some(Status::success(message));
+                    return;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    // Fall through and save a local override instead.
+                }
+                Err(error) => {
+                    self.status = Some(Status::error(format!(
+                        "Could not save {}: {error}",
+                        form.path.display()
+                    )));
+                    return;
+                }
+            }
+        }
+
+        let local_path = self.user_dir.join(&form.key.file_name);
+        let local_key = EntryKey {
+            source: Source::Local,
+            file_name: form.key.file_name.clone(),
+        };
+        match desktop::write_entry(&local_path, &content, true) {
+            Ok(()) => {
+                let switch_to_local = self.active_page() == Page::System;
+                self.reload_entries();
+                self.load_entry(local_key);
+                self.confirm_delete = false;
+                if switch_to_local && let Some(id) = self.nav_id_for(Page::Local) {
+                    self.nav.activate(id);
+                }
+                let message = if form.key.source == Source::System {
+                    format!(
+                        "Saved as a local override in {}. The system file was not changed.",
+                        local_path.display()
+                    )
+                } else {
+                    format!("Saved to {}.", local_path.display())
+                };
+                self.status = Some(Status::success(message));
+            }
+            Err(error) => {
+                self.status = Some(Status::error(format!(
+                    "Could not save {}: {error}",
+                    local_path.display()
+                )));
+            }
+        }
+    }
+
+    fn delete_local(&mut self) {
+        let Some(form) = self.form.clone() else {
+            return;
+        };
+        if form.key.source != Source::Local {
+            self.confirm_delete = false;
+            return;
+        }
+
+        self.confirm_delete = false;
+        match fs::remove_file(&form.path) {
+            Ok(()) => {
+                let was_on_local_page = self.active_page() == Page::Local;
+                self.reload_entries();
+
+                let system_key = EntryKey {
+                    source: Source::System,
+                    file_name: form.key.file_name.clone(),
+                };
+                self.selected = None;
+                self.form = None;
+
+                if was_on_local_page || !self.load_entry(system_key) {
+                    self.status = Some(Status::success(format!(
+                        "Deleted local file {}.",
+                        form.path.display()
+                    )));
+                } else {
+                    self.status = Some(Status::success(format!(
+                        "Deleted local file {}. Showing the system entry.",
+                        form.path.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.reload_entries();
+                self.selected = None;
+                self.form = None;
+                self.status = Some(Status::info("The local file was already removed."));
+            }
+            Err(error) => {
+                self.status = Some(Status::error(format!(
+                    "Could not delete {}: {error}",
+                    form.path.display()
+                )));
+            }
+        }
+    }
+
+    fn view_about(&self) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing();
+        let about = widget::about(&self.about, |url| Message::LaunchUrl(url.to_string()));
+
+        widget::container(about)
+            .class(cosmic::theme::Container::Background)
+            .padding(space.space_xl)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .into()
+    }
+
+    fn view_sidebar(&self, page: Page) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing();
+        let all_for_page = desktop::entries_for_source(&self.entries, page.source());
+        let total = all_for_page.len();
+        let entries = all_for_page
+            .into_iter()
+            .filter(|entry| desktop::matches_query(entry, &self.query))
+            .collect::<Vec<_>>();
+
+        let system_ids = self
+            .entries
+            .iter()
+            .filter(|entry| entry.source == Source::System)
+            .map(|entry| entry.file_name.as_str())
+            .collect::<HashSet<_>>();
+        let local_ids = self
+            .entries
+            .iter()
+            .filter(|entry| entry.source == Source::Local)
+            .map(|entry| entry.file_name.as_str())
+            .collect::<HashSet<_>>();
+
+        let search = widget::text_input::search_input("Search applications", &self.query)
+            .on_input(Message::Search)
+            .on_clear(Message::ClearSearch);
+
+        let count_text = if self.query.trim().is_empty() {
+            format!("{total} {}", if total == 1 { "entry" } else { "entries" })
+        } else {
+            format!("{} of {total} entries", entries.len())
+        };
+
+        let refresh_button = widget::button::icon(icon::from_name("view-refresh-symbolic"))
+            .tooltip("Refresh the application list")
+            .on_press(Message::Refresh);
+
+        let count_row = widget::row::with_capacity(3)
+            .push(widget::text::caption(count_text))
+            .push(widget::space::horizontal())
+            .push(refresh_button)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+
+        let mut list = widget::list::list_column::<Message>()
+            .list_item_padding([space.space_xxs, space.space_xs]);
+
+        for entry in &entries {
+            let key = entry.key();
+            let selected = self.selected.as_ref() == Some(&key);
+            let icon_name = usable_icon_name(&entry.fields.icon, "application-x-executable");
+            let mut caption = source_caption(entry, page, &system_ids, &local_ids).to_owned();
+            if !entry.fields.visible() {
+                caption.push_str(" · Hidden");
+            }
+            caption.push_str(" · ");
+            caption.push_str(entry.id());
+
+            let content = widget::row::with_capacity(2)
+                .push(widget::icon::from_name(icon_name).size(32))
+                .push(
+                    widget::column::with_capacity(2)
+                        .push(widget::text::body(entry.display_name()))
+                        .push(widget::text::caption(caption))
+                        .spacing(2)
+                        .width(Length::Fill),
+                )
+                .spacing(space.space_xs)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
+
+            list = list.add(
+                widget::list::button(content)
+                    .on_press(Message::Select(key))
+                    .selected(selected),
+            );
+        }
+
+        let list_area: Element<'_, Message> = if entries.is_empty() {
+            let (title, detail) = if self.query.trim().is_empty() {
+                (
+                    "No applications found",
+                    format!(
+                        "No desktop entries were found in {}.",
+                        self.directory_for(page)
+                    ),
+                )
+            } else {
+                ("No matches", "Try a different search word.".to_owned())
+            };
+
+            widget::container(
+                widget::column::with_capacity(3)
+                    .push(widget::icon::from_name(FALLBACK_APP_ICON).size(48))
+                    .push(widget::text::title3(title))
+                    .push(widget::text::caption(detail))
+                    .spacing(space.space_xs)
+                    .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .into()
+        } else {
+            widget::scrollable::vertical(list.into_element())
+                .height(Length::Fill)
+                .into()
+        };
+
+        let sidebar = widget::column::with_capacity(5)
+            .push(widget::text::title3(page.title()))
+            .push(search)
+            .push(count_row)
+            .push(list_area)
+            .spacing(space.space_s)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        widget::container(sidebar)
+            .class(cosmic::theme::Container::Background)
+            .padding(space.space_m)
+            .width(Length::Fixed(SIDEBAR_WIDTH))
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn directory_for(&self, page: Page) -> String {
+        match page.source() {
+            Some(Source::System) => self.system_dir.display().to_string(),
+            Some(Source::Local) => self.user_dir.display().to_string(),
+            None => format!(
+                "{} or {}",
+                self.system_dir.display(),
+                self.user_dir.display()
+            ),
+        }
+    }
+
+    fn view_editor(&self, page: Page) -> Element<'_, Message> {
+        let Some(form) = &self.form else {
+            return self.empty_editor(page);
+        };
+
+        let space = cosmic::theme::spacing();
+        let has_system_copy = self
+            .entries
+            .iter()
+            .any(|entry| entry.source == Source::System && entry.file_name == form.key.file_name);
+        let has_local_copy = self
+            .entries
+            .iter()
+            .any(|entry| entry.source == Source::Local && entry.file_name == form.key.file_name);
+
+        let source_text = match (form.key.source, has_system_copy) {
+            (Source::System, _) => "System file",
+            (Source::Local, true) => "Local override",
+            (Source::Local, false) => "Local file",
+        };
+
+        let icon_name = usable_icon_name(&form.fields.icon, "application-x-executable");
+        let display_name = if form.fields.name.trim().is_empty() {
+            form.key.file_name.as_str()
+        } else {
+            form.fields.name.as_str()
+        };
+
+        let mut title_row = widget::row::with_capacity(2)
+            .push(widget::text::title2(display_name))
+            .spacing(space.space_xs)
+            .align_y(Alignment::Center);
+        if form.dirty() {
+            title_row = title_row.push(
+                widget::container(widget::text::caption("Unsaved changes"))
+                    .class(cosmic::theme::Container::Secondary)
+                    .padding([2, 8]),
+            );
+        }
+
+        let meta = widget::column::with_capacity(3)
+            .push(title_row)
+            .push(widget::text::caption(format!(
+                "{} · {} · {}",
+                form.key.file_name,
+                source_text,
+                form.key.source.label()
+            )))
+            .push(widget::text::caption(form.path.display().to_string()))
+            .spacing(2)
+            .width(Length::Fill);
+
+        let header = widget::row::with_capacity(2)
+            .push(widget::icon::from_name(icon_name).size(48))
+            .push(meta)
+            .spacing(space.space_s)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+
+        let mut editor = widget::column::with_capacity(8)
+            .push(header)
+            .spacing(space.space_s)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        if let Some(status) = &self.status {
+            let status_row = widget::row::with_capacity(2)
+                .push(widget::icon::from_name(status.icon_name()).size(16))
+                .push(widget::text::body(&status.text))
+                .spacing(space.space_xs)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
+            editor = editor.push(
+                widget::container(status_row)
+                    .class(cosmic::theme::Container::Card)
+                    .padding(space.space_xs)
+                    .width(Length::Fill),
+            );
+        }
+
+        if form.key.source == Source::System && !desktop::is_writable(&form.path) {
+            let banner_row = widget::row::with_capacity(2)
+                .push(widget::icon::from_name("dialog-information-symbolic").size(16))
+                .push(widget::text::caption(format!(
+                    "This system file is read-only for your user. Save creates a local override in {}.",
+                    self.user_dir.display()
+                )))
+                .spacing(space.space_xs)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
+            editor = editor.push(
+                widget::container(banner_row)
+                    .class(cosmic::theme::Container::Card)
+                    .padding(space.space_xs)
+                    .width(Length::Fill),
+            );
+        }
+
+        let form_view = self.view_form(form, has_local_copy);
+        editor = editor
+            .push(widget::scrollable::vertical(form_view).height(Length::Fill))
+            .push(self.view_footer(form, has_local_copy));
+
+        editor.into()
+    }
+
+    fn empty_editor(&self, page: Page) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing();
+        let detail = match page {
+            Page::System => "Pick a system entry from the list to view or edit it.",
+            Page::Local => "Pick a local entry from the list to view or edit it.",
+            _ => "Pick an application from the list to view or edit its menu entry.",
+        };
+
+        widget::container(
+            widget::column::with_capacity(3)
+                .push(widget::icon::from_name(FALLBACK_APP_ICON).size(64))
+                .push(widget::text::title2("Select an application"))
+                .push(widget::text::body(detail))
+                .spacing(space.space_xs)
+                .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center)
+        .into()
+    }
+
+    fn view_form<'a>(&'a self, form: &'a Form, has_local_copy: bool) -> Element<'a, Message> {
+        let space = cosmic::theme::spacing();
+
+        let identity = widget::settings::section::<Message>()
+            .title("Application")
+            .add(field_column(
+                "Name",
+                Some("Required. This name is shown in the application menu."),
+                widget::text_input::text_input("Application name", &form.fields.name)
+                    .on_input(|value| Message::Field(Field::Name, value)),
+            ))
+            .add(field_column(
+                "Generic name",
+                Some("A short description of the kind of application, like \"Web Browser\"."),
+                widget::text_input::text_input("Generic name", &form.fields.generic_name)
+                    .on_input(|value| Message::Field(Field::GenericName, value)),
+            ))
+            .add(field_column(
+                "Comment",
+                Some("A short description shown as a tooltip in menus."),
+                widget::text_input::text_input("Description", &form.fields.comment)
+                    .on_input(|value| Message::Field(Field::Comment, value)),
+            ))
+            .add(field_column(
+                "Icon",
+                Some("An icon theme name or a path to an image file."),
+                widget::text_input::text_input("Icon name", &form.fields.icon)
+                    .on_input(|value| Message::Field(Field::Icon, value)),
+            ));
+
+        let menu = widget::settings::section::<Message>()
+            .title("Menu")
+            .add(field_column(
+                "Categories",
+                Some("Separate categories with semicolons, for example: Development;Utility;"),
+                widget::text_input::text_input("Category;Another;", &form.fields.categories)
+                    .on_input(|value| Message::Field(Field::Categories, value)),
+            ))
+            .add(field_column(
+                "Keywords",
+                Some("Extra search words, separated by semicolons."),
+                widget::text_input::text_input("keyword;another;", &form.fields.keywords)
+                    .on_input(|value| Message::Field(Field::Keywords, value)),
+            ))
+            .add(
+                widget::settings::item::builder("Show in application menu")
+                    .description(
+                        "When off, the entry is hidden from menus. The file is kept on disk.",
+                    )
+                    .control(widget::toggler(form.fields.visible()).on_toggle(Message::SetVisible)),
+            );
+
+        let launch = widget::settings::section::<Message>()
+            .title("Launch")
+            .add(field_column(
+                "Command",
+                Some("The executable and arguments. Field codes like %U or %F are allowed."),
+                widget::text_input::text_input("command %U", &form.fields.exec)
+                    .on_input(|value| Message::Field(Field::Exec, value)),
+            ))
+            .add(field_column(
+                "Working directory",
+                Some("Optional directory to start the application in."),
+                widget::text_input::text_input("Optional", &form.fields.working_dir)
+                    .on_input(|value| Message::Field(Field::WorkingDir, value)),
+            ))
+            .add(
+                widget::settings::item::builder("Run in terminal")
+                    .description("Open a terminal window when this application starts.")
+                    .control(widget::toggler(form.fields.terminal).on_toggle(Message::SetTerminal)),
+            );
+
+        let mut column = widget::column::with_capacity(4)
+            .push(identity)
+            .push(menu)
+            .push(launch)
+            .spacing(space.space_l)
+            .width(Length::Fill);
+
+        if form.key.source == Source::Local && has_local_copy {
+            column = column.push(
+                widget::text::caption(
+                    "This local file takes precedence over a system entry with the same file name.",
+                )
+                .width(Length::Fill),
+            );
+        }
+
+        column.into()
+    }
+
+    fn view_footer(&self, form: &Form, has_local_copy: bool) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing();
+
+        let save_button =
+            widget::button::suggested("Save").on_press_maybe(form.dirty().then_some(Message::Save));
+
+        let mut actions = widget::row::with_capacity(5)
+            .push(save_button)
+            .spacing(space.space_xs)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+
+        if form.dirty() {
+            actions = actions.push(widget::button::standard("Revert").on_press(Message::Revert));
+        }
+
+        if form.key.source == Source::System {
+            let label = if has_local_copy {
+                "Overwrite local override"
+            } else {
+                "Save local override"
+            };
+            actions = actions.push(widget::button::standard(label).on_press(Message::SaveLocal));
+        }
+
+        actions = actions.push(widget::space::horizontal());
+
+        if form.key.source == Source::Local && !self.confirm_delete {
+            actions =
+                actions.push(widget::button::text("Delete local file").on_press(Message::Delete));
+        }
+
+        let mut footer = widget::column::with_capacity(2)
+            .push(widget::divider::horizontal::light())
+            .push(actions)
+            .spacing(space.space_xs)
+            .width(Length::Fill);
+
+        if form.key.source == Source::Local && self.confirm_delete {
+            let confirm_row = widget::row::with_capacity(5)
+                .push(widget::icon::from_name("dialog-warning-symbolic").size(16))
+                .push(
+                    widget::text::body(format!(
+                        "Delete {}? This removes only the local file.",
+                        form.path.display()
+                    ))
+                    .width(Length::Fill),
+                )
+                .push(widget::button::destructive("Delete").on_press(Message::ConfirmDelete))
+                .push(widget::button::standard("Cancel").on_press(Message::CancelDelete))
+                .spacing(space.space_xs)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
+            footer = footer.push(confirm_row);
+        }
+
+        footer.into()
+    }
+}
+
+fn usable_icon_name<'a>(icon: &'a str, fallback: &'a str) -> &'a str {
+    let trimmed = icon.trim();
+    if trimmed.is_empty() || trimmed.contains('/') {
+        fallback
+    } else {
+        trimmed
+    }
+}
+
+fn source_caption(
+    entry: &DesktopEntry,
+    page: Page,
+    system_ids: &HashSet<&str>,
+    local_ids: &HashSet<&str>,
+) -> &'static str {
+    match (page, entry.source) {
+        (Page::All, Source::Local) if system_ids.contains(entry.file_name.as_str()) => {
+            "Local override"
+        }
+        (Page::All, Source::Local) => "Local file",
+        (Page::All, Source::System) => "System file",
+        (Page::Local, Source::Local) if system_ids.contains(entry.file_name.as_str()) => {
+            "Local override"
+        }
+        (Page::Local, Source::Local) => "Local file",
+        (Page::System, Source::System) if local_ids.contains(entry.file_name.as_str()) => {
+            "System file · overridden locally"
+        }
+        (Page::System, Source::System) => "System file",
+        _ if entry.source == Source::System => "System file",
+        _ => "Local file",
+    }
+}
+
+fn field_column<'a>(
+    label: &'a str,
+    helper: Option<&'a str>,
+    input: widget::TextInput<'a, Message>,
+) -> Element<'a, Message> {
+    let space_xxs = cosmic::theme::spacing().space_xxs;
+    let mut column = widget::column::with_capacity(3)
+        .push(widget::text::body(label))
+        .spacing(2)
+        .width(Length::Fill);
+
+    if let Some(helper) = helper {
+        column = column.push(widget::text::caption(helper).width(Length::Fill));
+    }
+
+    column
+        .push(input)
+        .spacing(space_xxs)
+        .width(Length::Fill)
+        .into()
+}
+
+/// Window size settings for the main editor window.
+pub fn window_size() -> Size {
+    Size::new(1180.0, 780.0)
+}

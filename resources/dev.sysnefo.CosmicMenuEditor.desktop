@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=COSMIC Menu Editor
+Comment=Edit application menu entries
+Exec=cosmic-menu-editor
+Icon=dev.sysnefo.CosmicMenuEditor
+Terminal=false
+Categories=Utility;Settings;
+Keywords=COSMIC;menu;editor;desktop;applications;
+StartupNotify=true

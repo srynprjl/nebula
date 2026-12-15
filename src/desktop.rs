@@ -1,0 +1,702 @@
+//! Read and write freedesktop.org desktop entries.
+//!
+//! The editor keeps the original file text so that comments, localized keys,
+//! actions, and keys this app does not edit are preserved when a file is saved.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+pub const SYSTEM_APPLICATIONS_DIR: &str = "/usr/share/applications";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Source {
+    System,
+    Local,
+}
+
+impl Source {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Local => "Local",
+        }
+    }
+}
+
+/// The effective desktop-entry values used by the editor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryFields {
+    pub entry_type: String,
+    pub name: String,
+    pub generic_name: String,
+    pub comment: String,
+    pub exec: String,
+    pub icon: String,
+    pub categories: String,
+    pub keywords: String,
+    pub working_dir: String,
+    pub terminal: bool,
+    pub no_display: bool,
+    pub hidden: bool,
+}
+
+impl Default for EntryFields {
+    fn default() -> Self {
+        Self {
+            entry_type: String::new(),
+            name: String::new(),
+            generic_name: String::new(),
+            comment: String::new(),
+            exec: String::new(),
+            icon: String::new(),
+            categories: String::new(),
+            keywords: String::new(),
+            working_dir: String::new(),
+            terminal: false,
+            no_display: false,
+            hidden: false,
+        }
+    }
+}
+
+impl EntryFields {
+    /// An entry is hidden from menus when either hidden flag is set.
+    pub fn visible(&self) -> bool {
+        !self.no_display && !self.hidden
+    }
+
+    /// Set menu visibility using `NoDisplay` and clear a stale `Hidden` flag.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.no_display = !visible;
+        self.hidden = false;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EntryKey {
+    pub source: Source,
+    pub file_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct DesktopEntry {
+    pub source: Source,
+    pub file_name: String,
+    pub path: PathBuf,
+    pub fields: EntryFields,
+    pub raw: String,
+}
+
+impl DesktopEntry {
+    pub fn key(&self) -> EntryKey {
+        EntryKey {
+            source: self.source,
+            file_name: self.file_name.clone(),
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        self.file_name
+            .strip_suffix(".desktop")
+            .unwrap_or(&self.file_name)
+    }
+
+    pub fn display_name(&self) -> &str {
+        let name = self.fields.name.trim();
+        if name.is_empty() { self.id() } else { name }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ScanResult {
+    pub entries: Vec<DesktopEntry>,
+    pub warnings: Vec<String>,
+}
+
+/// Directory for system-wide application entries.
+///
+/// `COSMIC_MENU_EDITOR_SYSTEM_DIR` can point to a different directory, which is
+/// useful for testing without touching the real system menu.
+pub fn system_dir() -> PathBuf {
+    std::env::var_os("COSMIC_MENU_EDITOR_SYSTEM_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(SYSTEM_APPLICATIONS_DIR))
+}
+
+/// Directory for per-user application entries and local overrides.
+///
+/// `COSMIC_MENU_EDITOR_USER_DIR` takes precedence, then `XDG_DATA_HOME`, then
+/// `~/.local/share/applications`.
+pub fn user_dir() -> PathBuf {
+    if let Some(value) = std::env::var_os("COSMIC_MENU_EDITOR_USER_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(value);
+    }
+
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(data_home).join("applications");
+    }
+
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".local/share/applications");
+    }
+
+    PathBuf::from(".local/share/applications")
+}
+
+/// Read application entries from both directories.
+///
+/// A missing directory is normal and produces no warning. Other directory
+/// errors are returned as warnings so the UI can show them.
+pub fn scan(system_dir: &Path, user_dir: &Path) -> ScanResult {
+    let mut result = ScanResult::default();
+
+    for (source, dir) in [(Source::System, system_dir), (Source::Local, user_dir)] {
+        let read_dir = match fs::read_dir(dir) {
+            Ok(read_dir) => read_dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                result
+                    .warnings
+                    .push(format!("Could not read {}: {error}", dir.display()));
+                continue;
+            }
+        };
+
+        for dir_entry in read_dir.flatten() {
+            let path = dir_entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
+                continue;
+            }
+
+            let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let file_name = file_name.to_owned();
+
+            let raw = match fs::read_to_string(&path) {
+                Ok(raw) => raw,
+                Err(_) => continue,
+            };
+
+            let Some(fields) = parse_fields(&raw) else {
+                continue;
+            };
+            if fields.entry_type != "Application" {
+                continue;
+            }
+
+            result.entries.push(DesktopEntry {
+                source,
+                file_name,
+                path,
+                fields,
+                raw,
+            });
+        }
+    }
+
+    sort_entries(&mut result.entries);
+    result
+}
+
+fn sort_entries(entries: &mut [DesktopEntry]) {
+    entries.sort_by_cached_key(|entry| {
+        (
+            entry.display_name().to_lowercase(),
+            entry.file_name.clone(),
+            entry.source,
+        )
+    });
+}
+
+/// Return the entries shown for a source filter.
+///
+/// `None` means all effective entries: a local file replaces a system file
+/// with the same file name. `Some(Source::System)` returns only the system
+/// files, and `Some(Source::Local)` returns only the local files.
+pub fn entries_for_source<'a>(
+    entries: &'a [DesktopEntry],
+    source: Option<Source>,
+) -> Vec<&'a DesktopEntry> {
+    let mut selected = match source {
+        Some(source) => entries
+            .iter()
+            .filter(|entry| entry.source == source)
+            .collect::<Vec<_>>(),
+        None => {
+            let mut effective: BTreeMap<&str, &DesktopEntry> = BTreeMap::new();
+            for entry in entries
+                .iter()
+                .filter(|entry| entry.source == Source::System)
+            {
+                effective.insert(&entry.file_name, entry);
+            }
+            for entry in entries.iter().filter(|entry| entry.source == Source::Local) {
+                effective.insert(&entry.file_name, entry);
+            }
+            effective.into_values().collect()
+        }
+    };
+
+    selected.sort_by_cached_key(|entry| {
+        (
+            entry.display_name().to_lowercase(),
+            entry.file_name.clone(),
+            entry.source,
+        )
+    });
+    selected
+}
+
+/// Case-insensitive search over names, IDs, and common desktop-entry values.
+pub fn matches_query(entry: &DesktopEntry, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+
+    let fields = &entry.fields;
+    [
+        fields.name.as_str(),
+        fields.generic_name.as_str(),
+        fields.comment.as_str(),
+        fields.exec.as_str(),
+        fields.icon.as_str(),
+        fields.categories.as_str(),
+        fields.keywords.as_str(),
+        entry.file_name.as_str(),
+    ]
+    .into_iter()
+    .any(|value| value.to_lowercase().contains(&query))
+}
+
+/// Parse the `[Desktop Entry]` group. Returns `None` when the group is absent.
+pub fn parse_fields(raw: &str) -> Option<EntryFields> {
+    let mut fields = EntryFields::default();
+    let mut in_desktop_entry = false;
+    let mut found_group = false;
+
+    for line in raw.lines() {
+        let line = line.trim_start_matches('\u{feff}');
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_desktop_entry = trimmed == "[Desktop Entry]";
+            found_group |= in_desktop_entry;
+            continue;
+        }
+        if !in_desktop_entry || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "Type" => fields.entry_type = value.trim().to_owned(),
+            "Name" => fields.name = decode_string(value),
+            "GenericName" => fields.generic_name = decode_string(value),
+            "Comment" => fields.comment = decode_string(value),
+            // Exec has its own quoting rules. Keep it verbatim.
+            "Exec" => fields.exec = value.to_owned(),
+            "Icon" => fields.icon = decode_string(value),
+            // List values keep their semicolons so the editor can write them back.
+            "Categories" => fields.categories = value.to_owned(),
+            "Keywords" => fields.keywords = value.to_owned(),
+            "Path" => fields.working_dir = decode_string(value),
+            "Terminal" => fields.terminal = value.trim().eq_ignore_ascii_case("true"),
+            "NoDisplay" => fields.no_display = value.trim().eq_ignore_ascii_case("true"),
+            "Hidden" => fields.hidden = value.trim().eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+
+    found_group.then_some(fields)
+}
+
+/// Apply edited fields to the original file text.
+///
+/// Only fields whose values changed are rewritten. Every other line, including
+/// comments, localized keys, and other groups, is kept byte-for-byte apart from
+/// the file's line endings being normalized to its existing style.
+pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String {
+    let mut pending: Vec<(&'static str, String)> = Vec::new();
+
+    macro_rules! update_string {
+        ($field:ident, $key:literal) => {
+            if new.$field != old.$field {
+                pending.push(($key, encode_string(&new.$field)));
+            }
+        };
+    }
+
+    update_string!(name, "Name");
+    update_string!(generic_name, "GenericName");
+    update_string!(comment, "Comment");
+    update_string!(exec, "Exec");
+    update_string!(icon, "Icon");
+    update_string!(categories, "Categories");
+    update_string!(keywords, "Keywords");
+    update_string!(working_dir, "Path");
+
+    if new.terminal != old.terminal {
+        pending.push(("Terminal", bool_value(new.terminal).to_owned()));
+    }
+
+    if new.no_display != old.no_display || new.hidden != old.hidden {
+        pending.push(("NoDisplay", bool_value(new.no_display).to_owned()));
+        pending.push(("Hidden", bool_value(new.hidden).to_owned()));
+    }
+
+    let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let had_trailing_newline = raw.ends_with('\n');
+    let lines = raw
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
+        .collect::<Vec<_>>();
+    // `split` leaves one empty item after a trailing newline. Drop it here and
+    // add the terminator back after joining.
+    let lines = if had_trailing_newline && lines.last().is_some_and(String::is_empty) {
+        &lines[..lines.len() - 1]
+    } else {
+        &lines[..]
+    };
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + pending.len());
+    let mut in_desktop_entry = false;
+    let mut found_group = false;
+
+    for line in lines {
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_desktop_entry {
+                flush_pending(&mut out, &mut pending);
+            }
+            in_desktop_entry = trimmed == "[Desktop Entry]";
+            found_group |= in_desktop_entry;
+            out.push(line.clone());
+            continue;
+        }
+
+        if in_desktop_entry && let Some((key, _)) = line.split_once('=') {
+            let key = key.trim();
+            if let Some(position) = pending
+                .iter()
+                .position(|(pending_key, _)| *pending_key == key)
+            {
+                let (_, value) = pending.remove(position);
+                out.push(format!("{key}={value}"));
+                continue;
+            }
+        }
+
+        out.push(line.clone());
+    }
+
+    if in_desktop_entry {
+        flush_pending(&mut out, &mut pending);
+    }
+
+    if !found_group {
+        if out.iter().any(|line| !line.trim().is_empty()) {
+            out.push(String::new());
+        }
+        out.push("[Desktop Entry]".to_owned());
+        flush_pending(&mut out, &mut pending);
+    }
+
+    let mut rendered = out.join(newline);
+    if had_trailing_newline || raw.is_empty() {
+        rendered.push_str(newline);
+    }
+    rendered
+}
+
+fn flush_pending(out: &mut Vec<String>, pending: &mut Vec<(&'static str, String)>) {
+    for (key, value) in pending.drain(..) {
+        out.push(format!("{key}={value}"));
+    }
+}
+
+fn bool_value(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
+}
+
+fn decode_string(value: &str) -> String {
+    let mut decoded = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            decoded.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => decoded.push(' '),
+            Some('n') => decoded.push('\n'),
+            Some('t') => decoded.push('\t'),
+            Some('r') => decoded.push('\r'),
+            Some('\\') => decoded.push('\\'),
+            Some(other) => {
+                decoded.push('\\');
+                decoded.push(other);
+            }
+            None => decoded.push('\\'),
+        }
+    }
+    decoded
+}
+
+fn encode_string(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => encoded.push_str("\\\\"),
+            '\n' => encoded.push_str("\\n"),
+            '\r' => encoded.push_str("\\r"),
+            '\t' => encoded.push_str("\\t"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded
+}
+
+/// Check whether this process can open an existing file for writing.
+pub fn is_writable(path: &Path) -> bool {
+    fs::OpenOptions::new().write(true).open(path).is_ok()
+}
+
+/// Write an entry file.
+///
+/// Local files are written through a temporary file in the same directory and
+/// renamed into place. System files are written in place so this works when
+/// the file itself is writable but its directory is not.
+pub fn write_entry(path: &Path, content: &str, atomic: bool) -> io::Result<()> {
+    if !atomic {
+        return fs::write(path, content);
+    }
+
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory")
+    })?;
+    fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let temp_path = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
+
+    let permissions = match fs::metadata(path) {
+        Ok(metadata) => metadata.permissions(),
+        Err(_) => default_file_permissions(),
+    };
+
+    let write_result = (|| {
+        let mut file = fs::File::create(&temp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        fs::set_permissions(&temp_path, permissions)?;
+        fs::rename(&temp_path, path)
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    write_result
+}
+
+#[cfg(unix)]
+fn default_file_permissions() -> fs::Permissions {
+    use std::os::unix::fs::PermissionsExt;
+    fs::Permissions::from_mode(0o644)
+}
+
+#[cfg(not(unix))]
+fn default_file_permissions() -> fs::Permissions {
+    fs::metadata(".")
+        .expect("current directory metadata")
+        .permissions()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "# Keep this comment\n[Desktop Entry]\nType=Application\nName=Old Name\nName[de]=Alter Name\nGenericName=Text Editor\nComment=Edit files\nExec=editor --new-window %F\nIcon=editor\nCategories=Utility;TextEditor;\nKeywords=text;editor;\nTerminal=false\nNoDisplay=false\nX-Custom=keep-me\n\n[Desktop Action new]\nName=New Document\nExec=editor --new\n";
+
+    #[test]
+    fn parses_desktop_group_and_ignores_actions() {
+        let fields = parse_fields(SAMPLE).expect("desktop group");
+        assert_eq!(fields.name, "Old Name");
+        assert_eq!(fields.generic_name, "Text Editor");
+        assert_eq!(fields.comment, "Edit files");
+        assert_eq!(fields.exec, "editor --new-window %F");
+        assert_eq!(fields.categories, "Utility;TextEditor;");
+        assert!(fields.visible());
+        assert!(!fields.terminal);
+    }
+
+    #[test]
+    fn renders_only_changed_fields_and_preserves_the_rest() {
+        let old = parse_fields(SAMPLE).unwrap();
+        let mut new = old.clone();
+        new.name = "New Name".to_owned();
+        new.comment = "Line one\nLine two".to_owned();
+        new.set_visible(false);
+
+        let rendered = render_fields(SAMPLE, &old, &new);
+        assert!(rendered.starts_with("# Keep this comment\n[Desktop Entry]\n"));
+        assert!(rendered.contains("\nName=New Name\n"));
+        assert!(rendered.contains("\nName[de]=Alter Name\n"));
+        assert!(rendered.contains("\nComment=Line one\\nLine two\n"));
+        assert!(rendered.contains("\nGenericName=Text Editor\n"));
+        assert!(rendered.contains("\nExec=editor --new-window %F\n"));
+        assert!(rendered.contains("\nNoDisplay=true\n"));
+        assert!(rendered.contains("\nHidden=false\n"));
+        assert!(rendered.contains("\nX-Custom=keep-me\n"));
+        assert!(rendered.contains("[Desktop Action new]\nName=New Document\nExec=editor --new\n"));
+
+        let reparsed = parse_fields(&rendered).unwrap();
+        assert_eq!(reparsed, new);
+        // The localized name and action name were not touched.
+        assert_eq!(rendered.matches("Name[de]=Alter Name").count(), 1);
+        assert_eq!(rendered.matches("Name=New Document").count(), 1);
+    }
+
+    #[test]
+    fn missing_keys_are_added_to_the_desktop_group() {
+        let raw = "[Desktop Entry]\nType=Application\nName=Editor\nExec=editor\n\n[Desktop Action new]\nName=New\n";
+        let old = parse_fields(raw).unwrap();
+        let mut new = old.clone();
+        new.icon = "editor-icon".to_owned();
+        new.set_visible(false);
+
+        let rendered = render_fields(raw, &old, &new);
+        let action_at = rendered.find("[Desktop Action new]").unwrap();
+        let icon_at = rendered.find("Icon=editor-icon").unwrap();
+        let no_display_at = rendered.find("NoDisplay=true").unwrap();
+        assert!(icon_at < action_at);
+        assert!(no_display_at < action_at);
+        assert_eq!(parse_fields(&rendered).unwrap(), new);
+    }
+
+    #[test]
+    fn local_entry_overrides_system_entry() {
+        let system = DesktopEntry {
+            source: Source::System,
+            file_name: "editor.desktop".into(),
+            path: PathBuf::from("/usr/share/applications/editor.desktop"),
+            fields: EntryFields {
+                name: "Editor".into(),
+                ..EntryFields::default()
+            },
+            raw: String::new(),
+        };
+        let mut local = system.clone();
+        local.source = Source::Local;
+        local.path = PathBuf::from("/home/user/.local/share/applications/editor.desktop");
+        local.fields.name = "My Editor".into();
+
+        let entries = vec![system, local.clone()];
+        let effective = entries_for_source(&entries, None);
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].fields.name, "My Editor");
+        assert_eq!(entries_for_source(&entries, Some(Source::System)).len(), 1);
+        assert_eq!(entries_for_source(&entries, Some(Source::Local)).len(), 1);
+        assert!(matches_query(&local, "MY EDITOR"));
+        assert!(matches_query(&local, "editor.desktop"));
+        assert!(!matches_query(&local, "browser"));
+    }
+
+    #[test]
+    fn hidden_flag_hides_entries() {
+        let mut fields = EntryFields {
+            hidden: true,
+            ..EntryFields::default()
+        };
+        assert!(!fields.visible());
+        fields.set_visible(true);
+        assert!(fields.visible());
+        assert!(!fields.no_display);
+        assert!(!fields.hidden);
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "cosmic-menu-editor-{label}-{}-{unique}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn scan_reads_both_directories_and_ignores_non_applications() {
+        let root = temp_dir("scan");
+        let system = root.join("system");
+        let local = root.join("local");
+        fs::create_dir_all(&system).unwrap();
+        fs::create_dir_all(&local).unwrap();
+
+        fs::write(
+            system.join("editor.desktop"),
+            "[Desktop Entry]\nType=Application\nName=System Editor\nExec=system-editor\n",
+        )
+        .unwrap();
+        fs::write(
+            local.join("editor.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Local Editor\nExec=local-editor\nNoDisplay=true\n",
+        )
+        .unwrap();
+        fs::write(
+            local.join("link.desktop"),
+            "[Desktop Entry]\nType=Link\nName=Website\nURL=https://example.com\n",
+        )
+        .unwrap();
+        fs::write(local.join("notes.txt"), "not an entry").unwrap();
+
+        let result = scan(&system, &local);
+        assert!(result.warnings.is_empty());
+        assert_eq!(result.entries.len(), 2);
+        assert_eq!(result.entries[0].source, Source::Local);
+        assert_eq!(result.entries[1].source, Source::System);
+
+        let effective = entries_for_source(&result.entries, None);
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].fields.name, "Local Editor");
+        assert!(!effective[0].fields.visible());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn write_entry_creates_and_replaces_local_files() {
+        let root = temp_dir("write");
+        let path = root.join("override.desktop");
+
+        write_entry(&path, "[Desktop Entry]\nName=First\n", true).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[Desktop Entry]\nName=First\n"
+        );
+
+        write_entry(&path, "[Desktop Entry]\nName=Second\n", true).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[Desktop Entry]\nName=Second\n"
+        );
+
+        let leftovers = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .count();
+        assert_eq!(leftovers, 0);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
