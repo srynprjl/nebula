@@ -8,8 +8,8 @@ use cosmic::app::Core;
 use cosmic::iced::alignment::{Horizontal, Vertical};
 use cosmic::iced::{Alignment, Length, Size};
 use cosmic::prelude::*;
-use cosmic::widget::{self, about::About, icon, menu, nav_bar};
 use cosmic::widget::icon::Handle;
+use cosmic::widget::{self, about::About, icon, menu, nav_bar};
 
 use crate::desktop::{self, DesktopEntry, EntryFields, EntryKey, Source};
 
@@ -64,6 +64,7 @@ pub enum Field {
 pub enum Message {
     Search(String),
     ClearSearch,
+    GroupHiddenApps(bool),
     Refresh,
     Select(EntryKey),
     Field(Field, String),
@@ -199,6 +200,8 @@ pub struct AppModel {
     selected: Option<EntryKey>,
     form: Option<Form>,
     query: String,
+    /// Move hidden entries after visible entries. On by default.
+    group_hidden_apps: bool,
     status: Option<Status>,
     confirm_delete: bool,
 }
@@ -273,6 +276,7 @@ impl cosmic::Application for AppModel {
             selected: None,
             form: None,
             query: String::new(),
+            group_hidden_apps: true,
             status,
             confirm_delete: false,
         };
@@ -356,6 +360,9 @@ impl cosmic::Application for AppModel {
             }
             Message::ClearSearch => {
                 self.query.clear();
+            }
+            Message::GroupHiddenApps(group) => {
+                self.group_hidden_apps = group;
             }
             Message::Refresh => self.refresh(true),
             Message::Select(key) => self.select(key),
@@ -451,6 +458,12 @@ impl AppModel {
         self.form = None;
         self.status = None;
         self.confirm_delete = false;
+    }
+
+    /// Put hidden entries after visible entries when the option is on.
+    /// The sort is stable, so the name order inside each group stays the same.
+    fn order_entries(&self, entries: &mut [&DesktopEntry]) {
+        order_entries(entries, self.group_hidden_apps);
     }
 
     fn reload_entries(&mut self) {
@@ -676,10 +689,11 @@ impl AppModel {
         let space = cosmic::theme::spacing();
         let all_for_page = desktop::entries_for_source(&self.entries, page.source());
         let total = all_for_page.len();
-        let entries = all_for_page
+        let mut entries = all_for_page
             .into_iter()
             .filter(|entry| desktop::matches_query(entry, &self.query))
             .collect::<Vec<_>>();
+        self.order_entries(&mut entries);
 
         let system_ids = self
             .entries
@@ -698,6 +712,11 @@ impl AppModel {
             .on_input(Message::Search)
             .on_clear(Message::ClearSearch);
 
+        let visible_count = entries
+            .iter()
+            .filter(|entry| entry.fields.visible())
+            .count();
+        let hidden_count = entries.len() - visible_count;
         let count_text = if self.query.trim().is_empty() {
             format!("{total} {}", if total == 1 { "entry" } else { "entries" })
         } else {
@@ -719,6 +738,19 @@ impl AppModel {
         // fixed-width cells instead of the grid widget: the grid widget
         // sizes its columns from the widest cell, so long names made the
         // whole grid wider than the panel.
+        let hidden_toggle =
+            widget::toggler(self.group_hidden_apps).on_toggle(Message::GroupHiddenApps);
+        let hidden_label = if self.group_hidden_apps && hidden_count > 0 {
+            widget::text::caption(format!("Hidden apps last ({hidden_count})"))
+        } else {
+            widget::text::caption("Hidden apps last")
+        };
+        let hidden_row = widget::row::with_capacity(3)
+            .push(hidden_label)
+            .push(widget::space::horizontal())
+            .push(hidden_toggle)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
         const GRID_COLUMNS: usize = 3;
         const GRID_CELL_WIDTH: f32 = 96.0;
         let mut grid = widget::column::with_capacity(entries.len() / GRID_COLUMNS + 1)
@@ -733,8 +765,7 @@ impl AppModel {
             for entry in chunk {
                 let key = entry.key();
                 let selected = self.selected.as_ref() == Some(&key);
-                let mut caption =
-                    source_caption(entry, page, &system_ids, &local_ids).to_owned();
+                let mut caption = source_caption(entry, page, &system_ids, &local_ids).to_owned();
                 if !entry.fields.visible() {
                     caption.push_str(" · Hidden");
                 }
@@ -799,10 +830,11 @@ impl AppModel {
                 .into()
         };
 
-        let sidebar = widget::column::with_capacity(5)
+        let sidebar = widget::column::with_capacity(6)
             .push(widget::text::title3(page.title()))
             .push(search)
             .push(count_row)
+            .push(hidden_row)
             .push(list_area)
             .spacing(space.space_s)
             .width(Length::Fill)
@@ -1257,4 +1289,48 @@ fn field_column<'a>(
 /// Window size settings for the main editor window.
 pub fn window_size() -> Size {
     Size::new(1180.0, 780.0)
+}
+
+/// Put hidden entries after visible entries when the option is on.
+/// The sort is stable, so the name order inside each group stays the same.
+fn order_entries(entries: &mut [&DesktopEntry], group_hidden: bool) {
+    if group_hidden {
+        entries.sort_by_key(|entry| !entry.fields.visible());
+    }
+}
+
+#[cfg(test)]
+mod hidden_group_tests {
+    use super::*;
+
+    #[test]
+    fn hidden_apps_move_after_visible_apps() {
+        let visible_entry = test_entry("visible.desktop", false);
+        let hidden_entry = test_entry("hidden.desktop", true);
+        let mut entries = vec![&hidden_entry, &visible_entry];
+        order_entries(&mut entries, true);
+        assert_eq!(entries[0].fields.visible(), true);
+        assert_eq!(entries[1].fields.visible(), false);
+    }
+
+    #[test]
+    fn hidden_apps_stay_in_place_when_option_is_off() {
+        let hidden_entry = test_entry("hidden.desktop", true);
+        let visible_entry = test_entry("visible.desktop", false);
+        let mut entries = vec![&hidden_entry, &visible_entry];
+        order_entries(&mut entries, false);
+        assert_eq!(entries[0].fields.visible(), false);
+    }
+
+    fn test_entry(file_name: &str, hidden: bool) -> DesktopEntry {
+        let mut fields = EntryFields::default();
+        fields.set_visible(!hidden);
+        DesktopEntry {
+            source: Source::System,
+            file_name: file_name.to_owned(),
+            path: PathBuf::from(file_name),
+            fields,
+            raw: String::new(),
+        }
+    }
 }
