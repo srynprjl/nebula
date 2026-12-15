@@ -40,6 +40,7 @@ You can search entries, open one entry, change its fields, and save your changes
 - **Actions list check** — The editor warns when the `Actions` list and the `[Desktop Action]` groups do not match (a listed name with no group, or a group not in the list), and it will not save until they match. **Add action group** creates a new group and adds it to the list. **Remove this action group** deletes a group and its list name.
 - **Preserved file content** — Comments, localized names, and unknown keys stay in the file.
 - **Icon support** — Theme icons and image paths work. PNG, JPEG, GIF, WebP, TIFF, BMP, ICO, and SVG files are supported. **Browse** opens an icon browser for theme icons. **Choose file** opens a file chooser for PNG and other image files.
+- **Icon preview** — A preview under each Icon field shows the picture for the typed name or path, with a short message if it was not found. **Browse** and **Choose file** each show a large preview of the icon or file under the mouse, with its name and theme or folder path.
 - **Native look** — The app uses libcosmic, so it follows your desktop theme and accent colors.
 - **Smooth rendering** — Icon handles are cached, so the grid does not reread icon files on every redraw.
 
@@ -50,7 +51,7 @@ You can change:
 - Name
 - Generic name
 - Comment
-- Icon (type a name, Browse theme icons, or Choose file)
+- Icon (type a name, Browse theme icons, or Choose file; a preview shows the picture and says if it was not found)
 - Spec version
 - Categories
 - Keywords

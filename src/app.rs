@@ -193,6 +193,8 @@ pub enum Message {
     IconSearchChanged(String),
     IconThemeSelected(usize),
     PickIcon(PickedIconName),
+    PreviewIcon(String),
+    PreviewIconFile(PathBuf),
     CloseIconBrowser,
     ChooseIconFile(IconTarget),
     IconFileDirChanged(String),
@@ -721,11 +723,23 @@ impl cosmic::Application for AppModel {
                     themes,
                     theme_index,
                     query: String::new(),
+                    current: current,
+                    hovered: None,
                 });
             }
             Message::IconSearchChanged(value) => {
                 if let Some(browser) = &mut self.icon_browser {
                     browser.query = value;
+                }
+            }
+            Message::PreviewIcon(name) => {
+                if let Some(browser) = &mut self.icon_browser {
+                    browser.hovered = Some(name);
+                }
+            }
+            Message::PreviewIconFile(path) => {
+                if let Some(files) = &mut self.icon_files {
+                    files.hovered = Some(path);
                 }
             }
             Message::IconThemeSelected(index) => {
@@ -757,7 +771,12 @@ impl cosmic::Application for AppModel {
                     .map(|path| icons::parent_or_home(&path))
                     .unwrap_or_else(icons::default_dir);
                 self.icon_browser = None;
-                self.icon_files = Some(IconFiles { target, dir });
+                self.icon_files = Some(IconFiles {
+                    target,
+                    dir,
+                    current,
+                    hovered: None,
+                });
             }
             Message::IconFileDirChanged(value) => {
                 if let Some(files) = &mut self.icon_files {
@@ -1557,6 +1576,8 @@ impl AppModel {
                     .height(Length::Fixed(40.0))
                     .padding(4)
                     .class(cosmic::theme::Button::Text);
+                let button =
+                    widget::mouse_area(button).on_enter(Message::PreviewIcon(name.clone()));
                 row = row.push(widget::tooltip(
                     button,
                     widget::text::caption(name.clone()),
@@ -1578,6 +1599,22 @@ impl AppModel {
         } else {
             grid = grid.push(widget::text::body("No icon themes were found."));
         }
+        let preview = match browser_preview_name(browser).and_then(|name| {
+            theme.and_then(|theme| theme.icons.get(&name).cloned().map(|path| (name, path)))
+        }) {
+            Some((name, path)) => large_icon_preview(
+                cached_icon_handle(path.to_string_lossy().as_ref()),
+                &name,
+                &format!(
+                    "From the {} theme",
+                    theme
+                        .map(|theme| theme.theme.as_str())
+                        .unwrap_or("selected")
+                ),
+                "Move the mouse over an icon to see it here.",
+            ),
+            None => large_icon_preview(None, "", "", "Move the mouse over an icon to see it here."),
+        };
         let content = widget::column::with_capacity(5)
             .push(widget::text::title2("Choose an icon"))
             .push(
@@ -1599,6 +1636,7 @@ impl AppModel {
                     .align_y(Alignment::Center)
                     .width(Length::Fill),
             )
+            .push(preview)
             .push(widget::scrollable::vertical(grid).height(Length::Fill))
             .push(
                 widget::row::with_capacity(2)
@@ -1614,7 +1652,7 @@ impl AppModel {
                 .class(cosmic::theme::Container::Card)
                 .padding(space.space_l)
                 .width(Length::Fixed(720.0))
-                .height(Length::Fixed(560.0)),
+                .height(Length::Fixed(620.0)),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -1646,15 +1684,29 @@ impl AppModel {
                 .push(widget::text::body(label).width(Length::Fill))
                 .spacing(space.space_xs)
                 .align_y(Alignment::Center);
-            list = list.push(
+            let row = widget::mouse_area(
                 widget::button::custom(row)
                     .on_press(Message::PickIconFile(path.clone()))
                     .width(Length::Fill),
-            );
+            )
+            .on_enter(Message::PreviewIconFile(path.clone()));
+            list = list.push(row);
         }
         if images.is_empty() {
             list = list.push(widget::text::body("No image files in this folder."));
         }
+        let preview = match files_preview_path(files, &images) {
+            Some(path) if path.is_file() => large_icon_preview(
+                cached_icon_handle(path.to_string_lossy().as_ref()),
+                &path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string()),
+                &path.display().to_string(),
+                "Move the mouse over a file to see it here.",
+            ),
+            _ => large_icon_preview(None, "", "", "Move the mouse over a file to see it here."),
+        };
         let content = widget::column::with_capacity(5)
             .push(widget::text::title2("Choose an image file"))
             .push(widget::text::caption(
@@ -1668,6 +1720,7 @@ impl AppModel {
                 .on_input(Message::IconFileDirChanged)
                 .width(Length::Fill),
             )
+            .push(preview)
             .push(widget::scrollable::vertical(list).height(Length::Fill))
             .push(
                 widget::row::with_capacity(2)
@@ -1683,7 +1736,7 @@ impl AppModel {
                 .class(cosmic::theme::Container::Card)
                 .padding(space.space_l)
                 .width(Length::Fixed(620.0))
-                .height(Length::Fixed(520.0)),
+                .height(Length::Fixed(580.0)),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -2205,16 +2258,22 @@ impl AppModel {
             .add(field_column(
                 "Icon",
                 Some("An icon theme name or a path to an image file. Use Browse to pick from icon themes, or Choose file for a PNG or other image file."),
-                widget::row::with_capacity(3)
+                widget::column::with_capacity(2)
                     .push(
-                        widget::text_input::text_input("Icon name", &form.fields.icon)
-                            .on_input(|value| Message::Field(Field::Icon, value))
+                        widget::row::with_capacity(3)
+                            .push(
+                                widget::text_input::text_input("Icon name", &form.fields.icon)
+                                    .on_input(|value| Message::Field(Field::Icon, value))
+                                    .width(Length::Fill),
+                            )
+                            .push(widget::button::standard("Browse").on_press(Message::BrowseIcons(IconTarget::Main)))
+                            .push(widget::button::standard("Choose file").on_press(Message::ChooseIconFile(IconTarget::Main)))
+                            .spacing(8)
+                            .align_y(Alignment::Center)
                             .width(Length::Fill),
                     )
-                    .push(widget::button::standard("Browse").on_press(Message::BrowseIcons(IconTarget::Main)))
-                    .push(widget::button::standard("Choose file").on_press(Message::ChooseIconFile(IconTarget::Main)))
-                    .spacing(8)
-                    .align_y(Alignment::Center)
+                    .push(icon_field_preview(&form.fields.icon))
+                    .spacing(4)
                     .width(Length::Fill),
             ))
             .add(field_column(
@@ -2356,12 +2415,16 @@ impl AppModel {
                 .add(field_column(
                     "Icon",
                     Some("Optional icon name or path for this action. Leave empty to omit it. Use Browse or Choose file to pick one."),
-                    widget::row::with_capacity(3)
-                        .push(widget::text_input::text_input("Optional", &action.icon).on_input(move |value| Message::ActionField(index, ActionField::Icon, value)).width(Length::Fill))
-                        .push(widget::button::standard("Browse").on_press(Message::BrowseIcons(IconTarget::Action(index))))
-                        .push(widget::button::standard("Choose file").on_press(Message::ChooseIconFile(IconTarget::Action(index))))
-                        .spacing(8)
-                        .align_y(Alignment::Center)
+                    widget::column::with_capacity(2)
+                        .push(widget::row::with_capacity(3)
+                            .push(widget::text_input::text_input("Optional", &action.icon).on_input(move |value| Message::ActionField(index, ActionField::Icon, value)).width(Length::Fill))
+                            .push(widget::button::standard("Browse").on_press(Message::BrowseIcons(IconTarget::Action(index))))
+                            .push(widget::button::standard("Choose file").on_press(Message::ChooseIconFile(IconTarget::Action(index))))
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                            .width(Length::Fill))
+                        .push(icon_field_preview(&action.icon))
+                        .spacing(4)
                         .width(Length::Fill),
                 ));
             column = column.push(section);
@@ -2462,6 +2525,38 @@ fn app_icon(icon: &str, size: u16) -> Element<'static, Message> {
     } else {
         fallback_icon(size)
     }
+}
+
+/// The preview next to a typed icon value. It shows the picture and
+/// says if the value was found. `value` is the field text.
+fn icon_field_preview(value: &str) -> Element<'static, Message> {
+    let space = cosmic::theme::spacing();
+    let handle = cached_icon_handle(value);
+    let status = icon_preview_status(value, handle.is_some());
+    let picture: Element<'static, Message> = match (handle, status) {
+        (Some(handle), _) => widget::icon::icon(handle).size(48).into(),
+        (None, IconPreviewStatus::MissingPath | IconPreviewStatus::MissingName) => {
+            widget::icon::from_name("dialog-error-symbolic")
+                .size(48)
+                .into()
+        }
+        (None, _) => fallback_icon(48),
+    };
+    let mut texts = widget::column::with_capacity(2)
+        .push(widget::text::caption(icon_preview_text(status).to_owned()))
+        .spacing(2)
+        .width(Length::Fill);
+    let shown = value.trim();
+    if !shown.is_empty() && status != IconPreviewStatus::Empty {
+        texts = texts.push(widget::text::caption(shown.to_owned()));
+    }
+    widget::row::with_capacity(2)
+        .push(picture)
+        .push(texts)
+        .spacing(space.space_xs)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
 }
 
 /// Cache resolved icon handles so icon theme and file lookups do not run on
@@ -2570,6 +2665,30 @@ struct IconBrowser {
     themes: Vec<ThemeIcons>,
     theme_index: usize,
     query: String,
+    /// Icon name the field had when the browser opened.
+    current: String,
+    /// Icon name under the mouse. It drives the large preview.
+    hovered: Option<String>,
+}
+
+/// The icon to show in the large preview of the icon browser.
+/// The icon under the mouse wins. Else the opening icon wins.
+/// Else the first icon that matches the search wins.
+fn browser_preview_name(browser: &IconBrowser) -> Option<String> {
+    let theme = browser.themes.get(browser.theme_index)?;
+    let query = browser.query.trim().to_lowercase();
+    let matches = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
+    if let Some(name) = &browser.hovered
+        && theme.icons.contains_key(name)
+        && matches(name)
+    {
+        return Some(name.clone());
+    }
+    let current = browser.current.trim();
+    if theme.icons.contains_key(current) && matches(current) {
+        return Some(current.to_owned());
+    }
+    theme.icons.keys().find(|name| matches(name)).cloned()
 }
 
 /// State for the image file chooser window.
@@ -2577,6 +2696,100 @@ struct IconBrowser {
 struct IconFiles {
     target: IconTarget,
     dir: PathBuf,
+    /// Icon value the field had when the chooser opened.
+    current: String,
+    /// File under the mouse. It drives the large preview.
+    hovered: Option<PathBuf>,
+}
+
+/// The file to show in the large preview of the file chooser.
+/// The file under the mouse wins. Else the opening file wins.
+/// Else no file is shown.
+fn files_preview_path(files: &IconFiles, images: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(path) = &files.hovered
+        && images.contains(path)
+    {
+        return Some(path.clone());
+    }
+    let current = icon_path(files.current.trim())?;
+    images.contains(&current).then_some(current)
+}
+
+/// What the preview next to a typed icon value should say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IconPreviewStatus {
+    Empty,
+    Found,
+    MissingPath,
+    MissingName,
+}
+
+/// Classify a typed icon value. A path is a value that starts with
+/// `/`, `~/`, or `file://`. Every other value is an icon theme name.
+fn icon_preview_status(value: &str, found: bool) -> IconPreviewStatus {
+    let value = value.trim();
+    if value.is_empty() {
+        IconPreviewStatus::Empty
+    } else if found {
+        IconPreviewStatus::Found
+    } else if icon_path(value).is_some() {
+        IconPreviewStatus::MissingPath
+    } else {
+        IconPreviewStatus::MissingName
+    }
+}
+
+/// Short text for the preview next to a typed icon value.
+fn icon_preview_text(status: IconPreviewStatus) -> &'static str {
+    match status {
+        IconPreviewStatus::Empty => "No icon set.",
+        IconPreviewStatus::Found => "Icon found.",
+        IconPreviewStatus::MissingPath => {
+            "This file was not found, or it is not a supported image."
+        }
+        IconPreviewStatus::MissingName => "No icon with this name was found.",
+    }
+}
+
+/// The large picture in a picker. `handle` is None when the picture
+/// cannot be shown. `name` and `detail` are the text next to it.
+fn large_icon_preview(
+    handle: Option<Handle>,
+    name: &str,
+    detail: &str,
+    empty_text: &str,
+) -> Element<'static, Message> {
+    let space = cosmic::theme::spacing();
+    let has_picture = handle.is_some();
+    let picture: Element<'static, Message> = match handle {
+        Some(handle) => widget::icon::icon(handle).size(96).into(),
+        None if name.is_empty() => widget::icon::from_name(FALLBACK_APP_ICON).size(96).into(),
+        None => widget::icon::from_name("dialog-error-symbolic")
+            .size(96)
+            .into(),
+    };
+    let text: Element<'static, Message> = if name.is_empty() {
+        widget::text::body(empty_text.to_owned()).into()
+    } else if !has_picture {
+        widget::column::with_capacity(2)
+            .push(widget::text::body(name.to_owned()))
+            .push(widget::text::caption("This picture cannot be shown."))
+            .spacing(2)
+            .into()
+    } else {
+        widget::column::with_capacity(2)
+            .push(widget::text::body(name.to_owned()))
+            .push(widget::text::caption(detail.to_owned()))
+            .spacing(2)
+            .into()
+    };
+    widget::row::with_capacity(2)
+        .push(picture)
+        .push(text)
+        .spacing(space.space_s)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
 }
 
 /// The kind of file behind an entry.
@@ -2817,6 +3030,91 @@ mod hidden_group_tests {
             Some(PathBuf::from("/apps/app.desktop"))
         );
         assert_eq!(backup_target(Path::new("/apps/app.desktop")), None);
+    }
+
+    #[test]
+    fn icon_preview_choice_uses_hover_then_current_then_first_match() {
+        use std::collections::BTreeMap;
+        let mut icons = BTreeMap::new();
+        icons.insert("alpha".to_owned(), PathBuf::from("/icons/alpha.png"));
+        icons.insert("beta".to_owned(), PathBuf::from("/icons/beta.png"));
+        icons.insert("gamma".to_owned(), PathBuf::from("/icons/gamma.png"));
+        let theme = ThemeIcons {
+            theme: "test".to_owned(),
+            icons,
+        };
+        let make_browser = |current: &str, hovered: Option<&str>, query: &str| IconBrowser {
+            target: IconTarget::Main,
+            themes: vec![theme.clone()],
+            theme_index: 0,
+            query: query.to_owned(),
+            current: current.to_owned(),
+            hovered: hovered.map(ToOwned::to_owned),
+        };
+        // Nothing hovered: the opening icon wins.
+        assert_eq!(
+            browser_preview_name(&make_browser("beta", None, "")).as_deref(),
+            Some("beta")
+        );
+        // Hover wins over the opening icon.
+        assert_eq!(
+            browser_preview_name(&make_browser("beta", Some("gamma"), "")).as_deref(),
+            Some("gamma")
+        );
+        // A hover that the search hides is skipped.
+        assert_eq!(
+            browser_preview_name(&make_browser("beta", Some("gamma"), "beta")).as_deref(),
+            Some("beta")
+        );
+        // No hover and an opening icon outside the search: first match wins.
+        assert_eq!(
+            browser_preview_name(&make_browser("gamma", None, "bet")).as_deref(),
+            Some("beta")
+        );
+        // No match at all: no preview name.
+        assert_eq!(
+            browser_preview_name(&make_browser("beta", Some("beta"), "zzz")),
+            None
+        );
+        // A typed value is split into path and name errors.
+        assert_eq!(icon_preview_status("", false), IconPreviewStatus::Empty);
+        assert_eq!(icon_preview_status("beta", true), IconPreviewStatus::Found);
+        assert_eq!(
+            icon_preview_status("/no/such.png", false),
+            IconPreviewStatus::MissingPath
+        );
+        assert_eq!(
+            icon_preview_status("file:///no/such.png", false),
+            IconPreviewStatus::MissingPath
+        );
+        assert_eq!(
+            icon_preview_status("no-such-icon", false),
+            IconPreviewStatus::MissingName
+        );
+        // The file preview uses hover, then the opening file.
+        let files = IconFiles {
+            target: IconTarget::Main,
+            dir: PathBuf::from("/icons"),
+            current: "/icons/beta.png".to_owned(),
+            hovered: None,
+        };
+        let images = vec![
+            PathBuf::from("/icons/alpha.png"),
+            PathBuf::from("/icons/beta.png"),
+        ];
+        assert_eq!(
+            files_preview_path(&files, &images),
+            Some(PathBuf::from("/icons/beta.png"))
+        );
+        let mut hovered = files.clone();
+        hovered.hovered = Some(PathBuf::from("/icons/alpha.png"));
+        assert_eq!(
+            files_preview_path(&hovered, &images),
+            Some(PathBuf::from("/icons/alpha.png"))
+        );
+        let mut stale = files;
+        stale.current = "/icons/gone.png".to_owned();
+        assert_eq!(files_preview_path(&stale, &images), None);
     }
 
     #[test]
