@@ -60,18 +60,32 @@ You can also delete a local file. The app asks you to confirm before it deletes 
 
 ## Install and run
 
-You need Rust. Then run:
+You need Rust and [just](https://github.com/casey/just). Then run:
 
 ```bash
 git clone https://github.com/sysnefo/app-menu-editor.git
 cd app-menu-editor
-cargo run
+just install
+```
+
+`just install` builds the optimized app and installs three files:
+
+- the binary to `~/.local/bin/app-menu-editor`
+- the desktop entry to `~/.local/share/applications/`
+- the icon to `~/.local/share/icons/hicolor/scalable/apps/`
+
+App Menu Editor will then show in your application menu.
+
+To run the app without installing:
+
+```bash
+just run
 ```
 
 For a release build:
 
 ```bash
-cargo build --release
+just optimized
 ./target/release/app-menu-editor
 ```
 

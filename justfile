@@ -10,6 +10,13 @@ build:
 optimized:
     cargo build --release
 
+# Install the optimized binary, desktop entry, and icon (run as user)
+install: optimized
+    install -Dm755 target/release/app-menu-editor "$HOME/.local/bin/app-menu-editor"
+    install -Dm644 resources/dev.sysnefo.AppMenuEditor.desktop "$HOME/.local/share/applications/dev.sysnefo.AppMenuEditor.desktop"
+    install -Dm644 resources/dev.sysnefo.AppMenuEditor.svg "$HOME/.local/share/icons/hicolor/scalable/apps/dev.sysnefo.AppMenuEditor.svg"
+    @echo "Installed. App Menu Editor should now show in your application menu."
+
 # Run the app (test build)
 run:
     cargo run
