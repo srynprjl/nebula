@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=App Menu Editor
+Name=Nebula
 Comment=Edit application menu entries
-Exec=app-menu-editor
-Icon=dev.sysnefo.AppMenuEditor
+Exec=nebula
+Icon=dev.sysnefo.Nebula
 Terminal=false
 Categories=Utility;Settings;
 Keywords=menu;editor;desktop;applications;

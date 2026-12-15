@@ -117,10 +117,10 @@ pub struct ScanResult {
 
 /// Directory for system-wide application entries.
 ///
-/// `COSMIC_MENU_EDITOR_SYSTEM_DIR` can point to a different directory, which is
+/// `NEBULA_SYSTEM_DIR` can point to a different directory, which is
 /// useful for testing without touching the real system menu.
 pub fn system_dir() -> PathBuf {
-    std::env::var_os("COSMIC_MENU_EDITOR_SYSTEM_DIR")
+    std::env::var_os("NEBULA_SYSTEM_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(SYSTEM_APPLICATIONS_DIR))
@@ -128,10 +128,10 @@ pub fn system_dir() -> PathBuf {
 
 /// Directory for per-user application entries and local overrides.
 ///
-/// `COSMIC_MENU_EDITOR_USER_DIR` takes precedence, then `XDG_DATA_HOME`, then
+/// `NEBULA_USER_DIR` takes precedence, then `XDG_DATA_HOME`, then
 /// `~/.local/share/applications`.
 pub fn user_dir() -> PathBuf {
-    if let Some(value) = std::env::var_os("COSMIC_MENU_EDITOR_USER_DIR").filter(|v| !v.is_empty()) {
+    if let Some(value) = std::env::var_os("NEBULA_USER_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(value);
     }
 
@@ -629,7 +629,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "app-menu-editor-{label}-{}-{unique}",
+            "nebula-{label}-{}-{unique}",
             std::process::id()
         ))
     }

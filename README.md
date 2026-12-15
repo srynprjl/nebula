@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/icons/app-128.png" width="112" height="112" alt="App Menu Editor icon">
+  <img src="docs/icons/app-128.png" width="112" height="112" alt="Nebula icon">
 </p>
 
-<h1 align="center">App Menu Editor</h1>
+<h1 align="center">Nebula</h1>
 
 <p align="center">
   A fast desktop-entry editor for Linux.
@@ -16,12 +16,12 @@
 </p>
 
 <p align="center">
-  <img src="docs/new_ss.png" width="860" alt="App Menu Editor window">
+  <img src="docs/new_ss.png" width="860" alt="Nebula window">
 </p>
 
 ## What it does
 
-App Menu Editor helps you fix and tune application menu entries without editing text files by hand.
+Nebula helps you fix and tune application menu entries without editing text files by hand.
 
 It reads entries from both system and user application folders:
 
@@ -63,18 +63,18 @@ You can also delete a local file. The app asks you to confirm before it deletes 
 You need Rust and [just](https://github.com/casey/just). Then run:
 
 ```bash
-git clone https://github.com/sysnefo/app-menu-editor.git
-cd app-menu-editor
+git clone https://github.com/srynprjl/nebula.git
+cd nebula
 just install
 ```
 
 `just install` builds the optimized app and installs three files:
 
-- the binary to `~/.local/bin/app-menu-editor`
+- the binary to `~/.local/bin/nebula`
 - the desktop entry to `~/.local/share/applications/`
 - the icon to `~/.local/share/icons/hicolor/scalable/apps/`
 
-App Menu Editor will then show in your application menu.
+Nebula will then show in your application menu.
 
 To run the app without installing:
 
@@ -86,7 +86,7 @@ For a release build:
 
 ```bash
 just optimized
-./target/release/app-menu-editor
+./target/release/nebula
 ```
 
 ## Desktop file
@@ -94,10 +94,10 @@ just optimized
 A sample desktop file is in `resources/`.
 
 ```bash
-install -Dm644 resources/dev.sysnefo.AppMenuEditor.desktop \
-  ~/.local/share/applications/dev.sysnefo.AppMenuEditor.desktop
-install -Dm644 resources/dev.sysnefo.AppMenuEditor.svg \
-  ~/.local/share/icons/hicolor/scalable/apps/dev.sysnefo.AppMenuEditor.svg
+install -Dm644 resources/dev.sysnefo.Nebula.desktop \
+  ~/.local/share/applications/dev.sysnefo.Nebula.desktop
+install -Dm644 resources/dev.sysnefo.Nebula.svg \
+  ~/.local/share/icons/hicolor/scalable/apps/dev.sysnefo.Nebula.svg
 ```
 
 ## How saving works
@@ -122,8 +122,8 @@ cargo run
 For tests with safe test folders:
 
 ```bash
-COSMIC_MENU_EDITOR_SYSTEM_DIR=/tmp/apps-system \
-COSMIC_MENU_EDITOR_USER_DIR=/tmp/apps-user \
+NEBULA_SYSTEM_DIR=/tmp/apps-system \
+NEBULA_USER_DIR=/tmp/apps-user \
 cargo run
 ```
 

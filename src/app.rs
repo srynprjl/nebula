@@ -14,9 +14,9 @@ use cosmic::widget::{self, about::About, icon, menu, nav_bar};
 use crate::desktop::{self, DesktopEntry, EntryFields, EntryKey, Source};
 use std::cmp::Ordering;
 
-const APP_ID: &str = "dev.sysnefo.AppMenuEditor";
-const APP_ICON: &[u8] = include_bytes!("../resources/dev.sysnefo.AppMenuEditor.svg");
-const WINDOW_TITLE: &str = "App Menu Editor";
+const APP_ID: &str = "dev.sysnefo.Nebula";
+const APP_ICON: &[u8] = include_bytes!("../resources/dev.sysnefo.Nebula.svg");
+const WINDOW_TITLE: &str = "Nebula";
 const SIDEBAR_WIDTH: f32 = 350.0;
 const FALLBACK_APP_ICON: &str = "application-x-executable-symbolic";
 
