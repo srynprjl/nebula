@@ -151,6 +151,7 @@ pub enum Message {
     SetTerminal(bool),
     Save,
     SaveLocal,
+    NewApp,
     SaveAll,
     SaveAndClose,
     CloseRequested,
@@ -168,6 +169,7 @@ pub enum Message {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MenuAction {
     Refresh,
+    NewApp,
     Save,
     SaveAll,
     Revert,
@@ -183,6 +185,7 @@ impl menu::action::MenuAction for MenuAction {
     fn message(&self) -> Self::Message {
         match self {
             Self::Refresh => Message::Refresh,
+            Self::NewApp => Message::NewApp,
             Self::Save => Message::Save,
             Self::SaveAll => Message::SaveAll,
             Self::Revert => Message::Revert,
@@ -245,6 +248,8 @@ struct Form {
     fields: EntryFields,
     original: EntryFields,
     raw: String,
+    /// True for a new local entry that has no file on disk yet.
+    is_new: bool,
 }
 
 impl Form {
@@ -255,11 +260,26 @@ impl Form {
             fields: entry.fields.clone(),
             original: entry.fields.clone(),
             raw: entry.raw.clone(),
+            is_new: false,
+        }
+    }
+
+    /// Start a blank local entry. The file is not on disk yet.
+    fn new_local(key: EntryKey, path: std::path::PathBuf) -> Self {
+        let mut fields = EntryFields::default();
+        fields.entry_type = "Application".to_owned();
+        Self {
+            key,
+            path,
+            fields: fields.clone(),
+            original: fields,
+            raw: "[Desktop Entry]\nType=Application\n".to_owned(),
+            is_new: true,
         }
     }
 
     fn dirty(&self) -> bool {
-        self.fields != self.original
+        self.is_new || self.fields != self.original
     }
 
     fn set_field(&mut self, field: Field, value: String) {
@@ -388,6 +408,7 @@ impl cosmic::Application for AppModel {
                 menu::items(
                     &self.key_binds,
                     vec![
+                        menu::Item::Button("New application", None, MenuAction::NewApp),
                         menu::Item::Button("Refresh", None, MenuAction::Refresh),
                         menu::Item::Button("Save changes", None, MenuAction::Save),
                         menu::Item::Button("Save all changes", None, MenuAction::SaveAll),
@@ -509,6 +530,10 @@ impl cosmic::Application for AppModel {
             }
             Message::SaveLocal => {
                 self.save(true);
+                return self.update_title();
+            }
+            Message::NewApp => {
+                self.new_app();
                 return self.update_title();
             }
             Message::SaveAll => {
@@ -679,7 +704,7 @@ impl AppModel {
 
     fn load_entry(&mut self, key: EntryKey) -> bool {
         if let Some(draft) = self.drafts.get(&key).cloned() {
-            if self.entries.iter().any(|entry| entry.key() == key) {
+            if draft.is_new || self.entries.iter().any(|entry| entry.key() == key) {
                 self.form = Some(draft);
                 self.selected = Some(key);
                 return true;
@@ -760,6 +785,14 @@ impl AppModel {
         let Some(key) = self.selected.clone() else {
             return;
         };
+        if self.form.as_ref().is_some_and(|form| form.is_new) {
+            self.drafts.remove(&key);
+            self.selected = None;
+            self.form = None;
+            self.confirm_delete = false;
+            self.status = Some(Status::info("New app discarded."));
+            return;
+        }
         self.drafts.remove(&key);
         self.confirm_delete = false;
         if self.load_entry_fresh(key) {
@@ -828,6 +861,61 @@ impl AppModel {
         }
     }
 
+    /// Start a new local entry. The file is not on disk yet.
+    /// Stash the open edit first, so it is not lost.
+    fn new_app(&mut self) {
+        self.stash_form();
+        if self.active_page() == Page::System {
+            if let Some(id) = self.nav_id_for(Page::Local) {
+                self.nav.activate(id);
+            }
+        }
+        let file_name = self.free_local_file_name();
+        let key = EntryKey {
+            source: Source::Local,
+            file_name: file_name.clone(),
+        };
+        let form = Form::new_local(key.clone(), self.user_dir.join(&file_name));
+        self.form = Some(form);
+        self.selected = Some(key);
+        self.status = Some(Status::info(
+            "New local app. Fill in Name and Command, then click Save.",
+        ));
+        self.confirm_delete = false;
+    }
+
+    /// Find a local file name that is not in use.
+    fn free_local_file_name(&self) -> String {
+        let taken: HashSet<&str> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.source == Source::Local)
+            .map(|entry| entry.file_name.as_str())
+            .collect();
+        let draft_names: HashSet<&str> = self
+            .drafts
+            .keys()
+            .filter(|key| key.source == Source::Local)
+            .map(|key| key.file_name.as_str())
+            .collect();
+        for index in 1.. {
+            let name = if index == 1 {
+                "new-app.desktop".to_owned()
+            } else {
+                format!("new-app-{index}.desktop")
+            };
+            let on_disk = self.user_dir.join(&name).exists();
+            if name != ""
+                && !taken.contains(name.as_str())
+                && !draft_names.contains(name.as_str())
+                && !on_disk
+            {
+                return name;
+            }
+        }
+        "new-app.desktop".to_owned()
+    }
+
     /// Save one form and set `status`. Used by the Save button.
     fn save_form(&mut self, form: Form, force_local: bool) {
         let result = self.savewrite(&form, force_local);
@@ -852,6 +940,12 @@ impl AppModel {
         }
         if form.fields.name.contains('\n') || form.fields.name.contains('\r') {
             return Err("Name must be a single line. Changes were not saved.".to_owned());
+        }
+        if form.is_new && form.fields.exec.trim().is_empty() {
+            return Err("Command cannot be empty. Changes were not saved.".to_owned());
+        }
+        if form.is_new && (form.fields.exec.contains('\n') || form.fields.exec.contains('\r')) {
+            return Err("Command must be a single line. Changes were not saved.".to_owned());
         }
         let content = desktop::render_fields(&form.raw, &form.original, &form.fields);
         let save_local = force_local || form.key.source == Source::Local;
@@ -880,7 +974,9 @@ impl AppModel {
         let _ = force_local;
         self.reload_entries();
         self.drafts.remove(&form.key);
-        let reload_key = if was_system && saved_path != form.path {
+        let reload_key = if form.is_new {
+            form.key.clone()
+        } else if was_system && saved_path != form.path {
             EntryKey {
                 source: Source::Local,
                 file_name: form.key.file_name.clone(),
@@ -1101,10 +1197,16 @@ impl AppModel {
             .tooltip("Refresh the application list")
             .on_press(Message::Refresh);
 
-        let count_row = widget::row::with_capacity(3)
+        let new_button = widget::button::standard("New")
+            .on_press(Message::NewApp)
+            .tooltip("Create a new local application");
+
+        let count_row = widget::row::with_capacity(4)
             .push(widget::text::caption(count_text))
             .push(widget::space::horizontal())
+            .push(new_button)
             .push(refresh_button)
+            .spacing(space.space_xs)
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
@@ -1274,10 +1376,14 @@ impl AppModel {
             .iter()
             .any(|entry| entry.source == Source::Local && entry.file_name == form.key.file_name);
 
-        let source_text = match (form.key.source, has_system_copy) {
-            (Source::System, _) => "System file",
-            (Source::Local, true) => "Local override",
-            (Source::Local, false) => "Local file",
+        let source_text = if form.is_new {
+            "New local file"
+        } else {
+            match (form.key.source, has_system_copy) {
+                (Source::System, _) => "System file",
+                (Source::Local, true) => "Local override",
+                (Source::Local, false) => "Local file",
+            }
         };
 
         let display_name = if form.fields.name.trim().is_empty() {
@@ -1505,7 +1611,7 @@ impl AppModel {
 
         actions = actions.push(widget::space::horizontal());
 
-        if form.key.source == Source::Local && !self.confirm_delete {
+        if form.key.source == Source::Local && !form.is_new && !self.confirm_delete {
             actions =
                 actions.push(widget::button::text("Delete local file").on_press(Message::Delete));
         }
