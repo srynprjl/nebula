@@ -715,48 +715,56 @@ impl AppModel {
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
+        // The sidebar is a fixed 350px wide panel. Build plain rows of
+        // fixed-width cells instead of the grid widget: the grid widget
+        // sizes its columns from the widest cell, so long names made the
+        // whole grid wider than the panel.
         const GRID_COLUMNS: usize = 3;
-        let mut grid = widget::grid::<Message>()
-            .column_spacing(space.space_xs as u16)
-            .row_spacing(space.space_xs as u16)
-            .width(Length::Shrink)
-            .max_width(320.0);
+        const GRID_CELL_WIDTH: f32 = 96.0;
+        let mut grid = widget::column::with_capacity(entries.len() / GRID_COLUMNS + 1)
+            .spacing(space.space_xs)
+            .width(Length::Fill);
 
-        for (index, entry) in entries.iter().enumerate() {
-            if index > 0 && index % GRID_COLUMNS == 0 {
-                grid = grid.insert_row();
-            }
-
-            let key = entry.key();
-            let selected = self.selected.as_ref() == Some(&key);
-            let mut caption = source_caption(entry, page, &system_ids, &local_ids).to_owned();
-            if !entry.fields.visible() {
-                caption.push_str(" · Hidden");
-            }
-
-            let cell = widget::column::with_capacity(2)
-                .push(app_icon(&entry.fields.icon, 42))
-                .push(
-                    widget::text::caption(entry.display_name())
-                        .align_x(Horizontal::Center)
-                        .width(Length::Fill),
-                )
-                .push(
-                    widget::text::caption(caption)
-                        .align_x(Horizontal::Center)
-                        .width(Length::Fill),
-                )
-                .spacing(2)
-                .align_x(Horizontal::Center)
+        for chunk in entries.chunks(GRID_COLUMNS) {
+            let mut row = widget::row::with_capacity(GRID_COLUMNS)
+                .spacing(space.space_xs)
                 .width(Length::Fill);
 
-            grid = grid.push(
-                widget::button::custom(cell)
-                    .on_press(Message::Select(key))
-                    .selected(selected)
-                    .padding(space.space_xs)
-                    .width(Length::Fixed(104.0)),
-            );
+            for entry in chunk {
+                let key = entry.key();
+                let selected = self.selected.as_ref() == Some(&key);
+                let mut caption =
+                    source_caption(entry, page, &system_ids, &local_ids).to_owned();
+                if !entry.fields.visible() {
+                    caption.push_str(" · Hidden");
+                }
+
+                let cell = widget::column::with_capacity(3)
+                    .push(app_icon(&entry.fields.icon, 42))
+                    .push(
+                        widget::text::caption(entry.display_name())
+                            .align_x(Horizontal::Center)
+                            .width(Length::Fill),
+                    )
+                    .push(
+                        widget::text::caption(caption)
+                            .align_x(Horizontal::Center)
+                            .width(Length::Fill),
+                    )
+                    .spacing(2)
+                    .align_x(Horizontal::Center)
+                    .width(Length::Fill);
+
+                row = row.push(
+                    widget::button::custom(cell)
+                        .on_press(Message::Select(key))
+                        .selected(selected)
+                        .padding(space.space_xs)
+                        .width(Length::Fixed(GRID_CELL_WIDTH)),
+                );
+            }
+
+            grid = grid.push(row);
         }
 
         let list_area: Element<'_, Message> = if entries.is_empty() {
