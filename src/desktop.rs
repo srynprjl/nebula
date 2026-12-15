@@ -67,11 +67,17 @@ impl EntryFields {
         !self.no_display && !self.hidden
     }
 
-    /// Set `NoDisplay` only. Do not change `Hidden`.
-    /// `Hidden` is a separate flag in the file. Other tools may read one
-    /// flag and not the other, so changing one flag must not clear the other.
+    /// Set `NoDisplay` from the shown state.
+    ///
+    /// Hide sets `NoDisplay=true` only. The app leaves the menu, but the
+    /// file stays on disk. Show sets `NoDisplay=false` and clears `Hidden`.
+    /// A stale `Hidden=true` would keep the app out of some menus even
+    /// after Show, so Show must clear it.
     pub fn set_visible(&mut self, visible: bool) {
         self.no_display = !visible;
+        if visible {
+            self.hidden = false;
+        }
     }
 }
 
@@ -618,18 +624,18 @@ mod tests {
             ..EntryFields::default()
         };
         assert!(!fields.visible());
-        // Showing sets NoDisplay off only. It does not clear Hidden.
-        // So the entry stays hidden while Hidden is set.
+        // Showing clears both flags, so the app returns to menus.
         fields.set_visible(true);
-        assert!(!fields.visible());
-        assert!(!fields.no_display);
-        assert!(fields.hidden);
-        fields.hidden = false;
         assert!(fields.visible());
+        assert!(!fields.no_display);
+        assert!(!fields.hidden);
+        fields.hidden = true;
+        assert!(!fields.visible());
+        // Hide sets NoDisplay only. It does not clear Hidden.
         fields.set_visible(false);
         assert!(!fields.visible());
         assert!(fields.no_display);
-        assert!(!fields.hidden);
+        assert!(fields.hidden);
     }
 
     #[test]

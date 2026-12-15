@@ -673,17 +673,31 @@ impl cosmic::Application for AppModel {
             Message::GoTo(page) => return self.switch_page(page),
             Message::HideTile(key) => {
                 if self.load_entry(key.clone()) {
+                    let mut name = key.file_name.clone();
                     if let Some(form) = &mut self.form {
                         form.fields.set_visible(false);
+                        if !form.fields.name.trim().is_empty() {
+                            name = form.fields.name.clone();
+                        }
                     }
+                    self.status = Some(Status::info(format!(
+                        "{name} will hide from the menu after Save."
+                    )));
                     self.sync_draft();
                 }
             }
             Message::ShowTile(key) => {
                 if self.load_entry(key.clone()) {
+                    let mut name = key.file_name.clone();
                     if let Some(form) = &mut self.form {
                         form.fields.set_visible(true);
+                        if !form.fields.name.trim().is_empty() {
+                            name = form.fields.name.clone();
+                        }
                     }
+                    self.status = Some(Status::info(format!(
+                        "{name} will show in the menu after Save."
+                    )));
                     self.sync_draft();
                 }
             }
@@ -1358,19 +1372,38 @@ impl AppModel {
                     .spacing(4)
                     .align_y(Alignment::Center)
                     .width(Length::Fill);
-                if !entry.fields.visible() {
+                // Use the open draft fields when there is one. The tile
+                // must show a Hide click at once, before the user saves.
+                let visible = if selected {
+                    self.form
+                        .as_ref()
+                        .map(|form| form.fields.visible())
+                        .unwrap_or_else(|| entry.fields.visible())
+                } else {
+                    self.drafts
+                        .get(&key)
+                        .map(|draft| draft.fields.visible())
+                        .unwrap_or_else(|| entry.fields.visible())
+                };
+                if !visible {
                     badges = badges.push(badge_icon("view-hidden-symbolic", "Hidden app"));
                 }
                 if self.draft_dirty(key.clone()) {
                     badges = badges.push(badge_icon("emblem-ok-symbolic", "Unsaved changes"));
                 }
 
-                let hide_or_show = if entry.fields.visible() {
-                    widget::button::text("Hide").on_press(Message::HideTile(key.clone()))
+                // The button sits outside the tile button. A button inside
+                // a button does not get the click.
+                let hide_or_show = if visible {
+                    widget::button::text("Hide from menu")
+                        .on_press(Message::HideTile(key.clone()))
+                        .tooltip("Hide from the application menu (NoDisplay=true). Save to keep.")
                 } else {
-                    widget::button::text("Show").on_press(Message::ShowTile(key.clone()))
+                    widget::button::text("Show in menu")
+                        .on_press(Message::ShowTile(key.clone()))
+                        .tooltip("Show in the application menu (NoDisplay=false). Save to keep.")
                 };
-                let cell = widget::column::with_capacity(4)
+                let cell = widget::column::with_capacity(3)
                     .push(app_icon(&entry.fields.icon, 42))
                     .push(
                         widget::text::caption(entry.display_name())
@@ -1378,18 +1411,21 @@ impl AppModel {
                             .width(Length::Fill),
                     )
                     .push(badges)
+                    .spacing(2)
+                    .align_x(Horizontal::Center)
+                    .width(Length::Fill);
+                let tile = widget::button::custom(cell)
+                    .on_press(Message::Select(key.clone()))
+                    .selected(selected)
+                    .padding(space.space_xs)
+                    .width(Length::Fill);
+                let cell_column = widget::column::with_capacity(2)
+                    .push(tile)
                     .push(hide_or_show)
                     .spacing(2)
                     .align_x(Horizontal::Center)
                     .width(Length::Fill);
-
-                row = row.push(
-                    widget::button::custom(cell)
-                        .on_press(Message::Select(key.clone()))
-                        .selected(selected)
-                        .padding(space.space_xs)
-                        .width(Length::Fill),
-                );
+                row = row.push(cell_column);
             }
 
             for _ in chunk.len()..GRID_COLUMNS {
@@ -1680,7 +1716,7 @@ impl AppModel {
             .add(
                 widget::settings::item::builder("Show in application menu")
                     .description(
-                        "On: shown in menus. Off: hidden from menus. The file stays on disk. Save to keep the change.",
+                        "On: shown in the application menu. Off: hidden. This sets NoDisplay=true and the app leaves the menu. Save to keep.",
                     )
                     .control(widget::toggler(form.fields.visible()).on_toggle(Message::SetVisible)),
             );
