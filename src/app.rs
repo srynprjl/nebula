@@ -286,8 +286,13 @@ impl Form {
         }
     }
 
+    /// A blank new entry is not dirty. It becomes dirty only after the
+    /// user types or toggles something, so a never-edited new entry does
+    /// not block closing and is not saveable content. The Save button
+    /// stays disabled for it because dirty() is false, until an edit
+    /// makes it dirty.
     fn dirty(&self) -> bool {
-        self.is_new || self.fields != self.original
+        self.fields != self.original
     }
 
     fn set_field(&mut self, field: Field, value: String) {
@@ -2044,6 +2049,18 @@ mod hidden_group_tests {
             .unwrap();
         assert!(saved);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn blank_new_entry_is_not_dirty_until_edited() {
+        let key = EntryKey {
+            source: Source::Local,
+            file_name: "new-app.desktop".into(),
+        };
+        let mut form = Form::new_local(key, PathBuf::from("new-app.desktop"));
+        assert!(!form.dirty());
+        form.set_field(Field::Name, "My App".into());
+        assert!(form.dirty());
     }
 
     fn test_entry(file_name: &str, hidden: bool) -> DesktopEntry {
