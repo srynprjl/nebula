@@ -67,10 +67,11 @@ impl EntryFields {
         !self.no_display && !self.hidden
     }
 
-    /// Set menu visibility using `NoDisplay` and clear a stale `Hidden` flag.
+    /// Set `NoDisplay` only. Do not change `Hidden`.
+    /// `Hidden` is a separate flag in the file. Other tools may read one
+    /// flag and not the other, so changing one flag must not clear the other.
     pub fn set_visible(&mut self, visible: bool) {
         self.no_display = !visible;
-        self.hidden = false;
     }
 }
 
@@ -617,10 +618,37 @@ mod tests {
             ..EntryFields::default()
         };
         assert!(!fields.visible());
+        // Showing sets NoDisplay off only. It does not clear Hidden.
+        // So the entry stays hidden while Hidden is set.
         fields.set_visible(true);
-        assert!(fields.visible());
+        assert!(!fields.visible());
         assert!(!fields.no_display);
+        assert!(fields.hidden);
+        fields.hidden = false;
+        assert!(fields.visible());
+        fields.set_visible(false);
+        assert!(!fields.visible());
+        assert!(fields.no_display);
         assert!(!fields.hidden);
+    }
+
+    #[test]
+    fn hide_sets_only_no_display_in_file() {
+        let raw = "[Desktop Entry]\nType=Application\nName=App\nExec=app\nNoDisplay=false\nHidden=false\n";
+        let old = parse_fields(raw).unwrap();
+        let mut new = old.clone();
+        new.set_visible(false);
+        let rendered = render_fields(raw, &old, &new);
+        assert!(rendered.contains("\nNoDisplay=true\n"));
+        assert!(rendered.contains("\nHidden=false\n"));
+        // Show again: only NoDisplay changes back.
+        let shown = parse_fields(&rendered).unwrap();
+        let mut back = shown.clone();
+        back.set_visible(true);
+        let rendered2 = render_fields(&rendered, &shown, &back);
+        assert!(rendered2.contains("\nNoDisplay=false\n"));
+        assert!(rendered2.contains("\nHidden=false\n"));
+        assert!(parse_fields(&rendered2).unwrap().visible());
     }
 
     fn temp_dir(label: &str) -> PathBuf {

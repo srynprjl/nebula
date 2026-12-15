@@ -172,6 +172,8 @@ pub enum Message {
     CancelDelete,
     GoTo(Page),
     LaunchUrl(String),
+    HideTile(EntryKey),
+    ShowTile(EntryKey),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -669,6 +671,22 @@ impl cosmic::Application for AppModel {
                 self.confirm_delete = false;
             }
             Message::GoTo(page) => return self.switch_page(page),
+            Message::HideTile(key) => {
+                if self.load_entry(key.clone()) {
+                    if let Some(form) = &mut self.form {
+                        form.fields.set_visible(false);
+                    }
+                    self.sync_draft();
+                }
+            }
+            Message::ShowTile(key) => {
+                if self.load_entry(key.clone()) {
+                    if let Some(form) = &mut self.form {
+                        form.fields.set_visible(true);
+                    }
+                    self.sync_draft();
+                }
+            }
             Message::LaunchUrl(url) => {
                 if let Err(error) = open::that_detached(&url) {
                     self.status = Some(Status::error(format!("Could not open link: {error}")));
@@ -1347,7 +1365,12 @@ impl AppModel {
                     badges = badges.push(badge_icon("emblem-ok-symbolic", "Unsaved changes"));
                 }
 
-                let cell = widget::column::with_capacity(3)
+                let hide_or_show = if entry.fields.visible() {
+                    widget::button::text("Hide").on_press(Message::HideTile(key.clone()))
+                } else {
+                    widget::button::text("Show").on_press(Message::ShowTile(key.clone()))
+                };
+                let cell = widget::column::with_capacity(4)
                     .push(app_icon(&entry.fields.icon, 42))
                     .push(
                         widget::text::caption(entry.display_name())
@@ -1355,13 +1378,14 @@ impl AppModel {
                             .width(Length::Fill),
                     )
                     .push(badges)
+                    .push(hide_or_show)
                     .spacing(2)
                     .align_x(Horizontal::Center)
                     .width(Length::Fill);
 
                 row = row.push(
                     widget::button::custom(cell)
-                        .on_press(Message::Select(key))
+                        .on_press(Message::Select(key.clone()))
                         .selected(selected)
                         .padding(space.space_xs)
                         .width(Length::Fill),
@@ -1495,10 +1519,17 @@ impl AppModel {
             form.fields.name.as_str()
         };
 
-        let mut title_row = widget::row::with_capacity(2)
+        let mut title_row = widget::row::with_capacity(4)
             .push(widget::text::title2(display_name))
             .spacing(space.space_xs)
             .align_y(Alignment::Center);
+        if !form.fields.visible() {
+            title_row = title_row.push(
+                widget::container(widget::text::caption("Hidden"))
+                    .class(cosmic::theme::Container::Secondary)
+                    .padding([2, 8]),
+            );
+        }
         if form.dirty() {
             title_row = title_row.push(
                 widget::container(widget::text::caption("Unsaved changes"))
@@ -1649,7 +1680,7 @@ impl AppModel {
             .add(
                 widget::settings::item::builder("Show in application menu")
                     .description(
-                        "When off, the entry is hidden from menus. The file is kept on disk.",
+                        "On: shown in menus. Off: hidden from menus. The file stays on disk. Save to keep the change.",
                     )
                     .control(widget::toggler(form.fields.visible()).on_toggle(Message::SetVisible)),
             );
