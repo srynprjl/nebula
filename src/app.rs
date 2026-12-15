@@ -6,7 +6,8 @@ use std::sync::Mutex;
 use cosmic::Application;
 use cosmic::app::Core;
 use cosmic::iced::alignment::{Horizontal, Vertical};
-use cosmic::iced::{Alignment, Length, Size};
+use cosmic::iced::window;
+use cosmic::iced::{Alignment, Length, Size, Subscription};
 use cosmic::prelude::*;
 use cosmic::widget::icon::Handle;
 use cosmic::widget::{self, about::About, icon, menu, nav_bar};
@@ -158,6 +159,10 @@ pub enum Message {
     SaveAll,
     SaveAndClose,
     CloseRequested,
+    /// The OS or taskbar closed the window. Fires after the window is gone.
+    WindowDestroyed(window::Id),
+    /// A new main window was opened after an OS close.
+    ReopenedWindow(window::Id),
     CloseWithoutSaving,
     CancelClose,
     DiscardAll,
@@ -320,6 +325,8 @@ pub struct AppModel {
     drafts: HashMap<EntryKey, Form>,
     confirm_close: bool,
     close_after_save: bool,
+    /// True after we choose to close for real. The next window close exits.
+    allow_exit: bool,
     status: Option<Status>,
     confirm_delete: bool,
 }
@@ -409,6 +416,7 @@ impl cosmic::Application for AppModel {
             drafts: HashMap::new(),
             confirm_close: false,
             close_after_save: false,
+            allow_exit: false,
             status,
             confirm_delete: false,
         };
@@ -450,12 +458,44 @@ impl cosmic::Application for AppModel {
     }
 
     fn on_app_exit(&mut self) -> Option<Self::Message> {
+        if self.allow_exit {
+            return None;
+        }
         if self.has_unsaved() {
             self.confirm_close = true;
             Some(Message::CloseRequested)
         } else {
             None
         }
+    }
+
+    // The window close button in the app header goes through on_app_exit.
+    // A close from the OS or taskbar does not. On COSMIC it destroys the
+    // window first, then calls this hook. We reopen the window when there
+    // are unsaved changes, so the prompt can still be shown. Main.rs sets
+    // exit_on_close(false), so the app stays alive for the reopen.
+    fn on_close_requested(&self, id: window::Id) -> Option<Self::Message> {
+        if self.allow_exit {
+            return None;
+        }
+        if self.core.main_window_id() == Some(id) && self.has_unsaved() {
+            return Some(Message::WindowDestroyed(id));
+        }
+        None
+    }
+
+    fn subscription(&self) -> Subscription<Self::Message> {
+        // On systems where CloseRequested reaches subscriptions (X11 and
+        // non-COSMIC Wayland), exit_on_close(false) stops the window from
+        // closing and this shows the prompt in the same window. On COSMIC
+        // this event does not fire; on_close_requested above handles it.
+        cosmic::iced::event::listen_with(|event, _status, _id| {
+            if let cosmic::iced::Event::Window(window::Event::CloseRequested) = event {
+                Some(Message::CloseRequested)
+            } else {
+                None
+            }
+        })
     }
 
     fn nav_model(&self) -> Option<&nav_bar::Model> {
@@ -565,7 +605,8 @@ impl cosmic::Application for AppModel {
                 self.save_all(true);
                 if !self.has_unsaved() {
                     self.confirm_close = false;
-                    return self.close_window();
+                    self.allow_exit = true;
+                    return cosmic::iced::exit();
                 }
                 self.close_after_save = false;
                 return self.update_title();
@@ -573,11 +614,23 @@ impl cosmic::Application for AppModel {
             Message::CloseRequested => {
                 self.confirm_close = self.has_unsaved();
             }
+            Message::WindowDestroyed(_id) => {
+                if !self.has_unsaved() {
+                    return Task::none();
+                }
+                self.confirm_close = true;
+                return self.reopen_window();
+            }
+            Message::ReopenedWindow(id) => {
+                self.core.set_main_window_id(Some(id));
+                return self.update_title();
+            }
             Message::CloseWithoutSaving => {
                 self.drafts.clear();
                 self.confirm_close = false;
                 self.close_after_save = false;
-                return self.close_window();
+                self.allow_exit = true;
+                return cosmic::iced::exit();
             }
             Message::CancelClose => {
                 self.confirm_close = false;
@@ -701,11 +754,18 @@ impl AppModel {
         }
     }
 
-    fn close_window(&self) -> Task<cosmic::Action<Message>> {
-        match self.core.main_window_id() {
-            Some(id) => cosmic::iced::window::close(id),
-            None => Task::none(),
-        }
+    /// Open a new main window after the OS destroyed the old one.
+    /// The prompt is shown in this window. Cancel keeps the app open.
+    fn reopen_window(&mut self) -> Task<cosmic::Action<Message>> {
+        let (id, task) = window::open(window::Settings {
+            size: window_size(),
+            min_size: Some(Size::new(860.0, 600.0)),
+            exit_on_close_request: false,
+            ..window::Settings::default()
+        });
+        self.core.set_main_window_id(Some(id));
+        task.map(|id| cosmic::Action::App(Message::ReopenedWindow(id)))
+            .chain(self.update_title())
     }
 
     /// Put hidden entries after visible entries when the option is on.

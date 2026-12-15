@@ -3,6 +3,7 @@ mod desktop;
 
 fn main() -> cosmic::iced::Result {
     let settings = cosmic::app::Settings::default()
+        .exit_on_close(false)
         .size(app::window_size())
         .size_limits(
             cosmic::iced::Limits::NONE
