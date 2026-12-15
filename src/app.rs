@@ -83,6 +83,14 @@ pub enum Field {
     WorkingDir,
 }
 
+/// Fields of one `[Desktop Action <id>]` group.
+#[derive(Clone, Copy, Debug)]
+pub enum ActionField {
+    Name,
+    Exec,
+    Icon,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortMode {
     NameAsc,
@@ -169,6 +177,7 @@ pub enum Message {
     Refresh,
     Select(EntryKey),
     Field(Field, String),
+    ActionField(usize, ActionField, String),
     SetVisible(bool),
     SetTerminal(bool),
     SetDBusActivatable(bool),
@@ -592,6 +601,20 @@ impl cosmic::Application for AppModel {
             }
             Message::Refresh => self.refresh(true),
             Message::Select(key) => self.select(key),
+            Message::ActionField(index, field, value) => {
+                if let Some(form) = &mut self.form
+                    && let Some(action) = form.fields.actions_groups.get_mut(index)
+                {
+                    match field {
+                        ActionField::Name => action.name = value,
+                        ActionField::Exec => action.exec = value,
+                        ActionField::Icon => action.icon = value,
+                    }
+                    self.status = None;
+                    self.confirm_delete = false;
+                }
+                self.sync_draft();
+            }
             Message::Field(field, value) => {
                 if let Some(form) = &mut self.form {
                     form.set_field(field, value);
@@ -1081,6 +1104,26 @@ impl AppModel {
             return Err(
                 "Use Only show in or Not show in, not both. Changes were not saved.".to_owned(),
             );
+        }
+        for action in &form.fields.actions_groups {
+            if action.name.trim().is_empty() {
+                return Err(format!(
+                    "Action {} needs a name. Changes were not saved.",
+                    action.id
+                ));
+            }
+            if action.name.contains('\n') || action.name.contains('\r') {
+                return Err(format!(
+                    "Action {} name must be a single line. Changes were not saved.",
+                    action.id
+                ));
+            }
+            if action.exec.contains('\n') || action.exec.contains('\r') {
+                return Err(format!(
+                    "Action {} command must be a single line. Changes were not saved.",
+                    action.id
+                ));
+            }
         }
         let content = desktop::render_fields(&form.raw, &form.original, &form.fields);
         let save_local = force_local || form.key.source == Source::Local;
@@ -1739,7 +1782,7 @@ impl AppModel {
             ))
             .add(field_column(
                 "Actions",
-                Some("Action names, separated by semicolons. Each action needs a [Desktop Action name] group in the file. You can keep or edit this list here."),
+                Some("Action names, separated by semicolons. Each name needs its own [Desktop Action name] group below."),
                 widget::text_input::text_input("NewWindow;OpenFolder;", &form.fields.actions)
                     .on_input(|value| Message::Field(Field::Actions, value)),
             ))
@@ -1814,12 +1857,36 @@ impl AppModel {
                     .on_input(|value| Message::Field(Field::StartupWMClass, value)),
             ));
 
-        let mut column = widget::column::with_capacity(4)
+        let mut column = widget::column::with_capacity(4 + form.fields.actions_groups.len() * 2)
             .push(identity)
             .push(menu)
             .push(launch)
             .spacing(space.space_l)
             .width(Length::Fill);
+
+        for (index, action) in form.fields.actions_groups.iter().enumerate() {
+            let section = widget::settings::section::<Message>()
+                .title(format!("Action: {}", action.id))
+                .add(field_column(
+                    "Name",
+                    Some("Required. The label shown for this action."),
+                    widget::text_input::text_input("Action name", &action.name)
+                        .on_input(move |value| Message::ActionField(index, ActionField::Name, value)),
+                ))
+                .add(field_column(
+                    "Command",
+                    Some("The executable and arguments for this action. Field codes like %U or %F are allowed."),
+                    widget::text_input::text_input("command %U", &action.exec)
+                        .on_input(move |value| Message::ActionField(index, ActionField::Exec, value)),
+                ))
+                .add(field_column(
+                    "Icon",
+                    Some("Optional icon name or path for this action. Leave empty to omit it."),
+                    widget::text_input::text_input("Optional", &action.icon)
+                        .on_input(move |value| Message::ActionField(index, ActionField::Icon, value)),
+                ));
+            column = column.push(section);
+        }
 
         if form.key.source == Source::Local && has_local_copy {
             column = column.push(

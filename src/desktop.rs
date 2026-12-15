@@ -54,6 +54,18 @@ pub struct EntryFields {
     pub startup_wm_class: String,
     pub no_display: bool,
     pub hidden: bool,
+    /// One item per `[Desktop Action <id>]` group, in file order.
+    pub actions_groups: Vec<ActionGroup>,
+}
+
+/// One `[Desktop Action <id>]` group from the Desktop Entry Specification.
+/// `id` is the text after `Desktop Action ` in the group header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionGroup {
+    pub id: String,
+    pub name: String,
+    pub exec: String,
+    pub icon: String,
 }
 
 impl Default for EntryFields {
@@ -80,6 +92,7 @@ impl Default for EntryFields {
             startup_wm_class: String::new(),
             no_display: false,
             hidden: false,
+            actions_groups: Vec::new(),
         }
     }
 }
@@ -310,6 +323,8 @@ pub fn parse_fields(raw: &str) -> Option<EntryFields> {
     let mut fields = EntryFields::default();
     let mut in_desktop_entry = false;
     let mut found_group = false;
+    // Index of the current `[Desktop Action <id>]` group, if any.
+    let mut current_action: Option<usize> = None;
 
     for line in raw.lines() {
         let line = line.trim_start_matches('\u{feff}');
@@ -317,16 +332,40 @@ pub fn parse_fields(raw: &str) -> Option<EntryFields> {
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             in_desktop_entry = trimmed == "[Desktop Entry]";
             found_group |= in_desktop_entry;
+            current_action = action_id_of_group(trimmed).map(|id| {
+                fields.actions_groups.push(ActionGroup {
+                    id: id.to_owned(),
+                    name: String::new(),
+                    exec: String::new(),
+                    icon: String::new(),
+                });
+                fields.actions_groups.len() - 1
+            });
             continue;
         }
-        if !in_desktop_entry || trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
 
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        match key.trim() {
+        let key = key.trim();
+        if let Some(index) = current_action {
+            let action = &mut fields.actions_groups[index];
+            match key {
+                "Name" => action.name = decode_string(value),
+                // Exec has its own quoting rules. Keep it verbatim.
+                "Exec" => action.exec = value.to_owned(),
+                "Icon" => action.icon = decode_string(value),
+                _ => {}
+            }
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        match key {
             "Type" => fields.entry_type = value.trim().to_owned(),
             "Version" => fields.version = value.trim().to_owned(),
             "Name" => fields.name = decode_string(value),
@@ -444,6 +483,10 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
     let mut out: Vec<String> = Vec::with_capacity(lines.len() + pending.len());
     let mut in_desktop_entry = false;
     let mut found_group = false;
+    // Pending edits for the current `[Desktop Action <id>]` group.
+    let mut action_pending: Vec<(&'static str, String)> = Vec::new();
+    let mut action_removals: Vec<&'static str> = Vec::new();
+    let mut current_action: Option<usize> = None;
 
     for line in lines {
         let trimmed = line.trim_start_matches('\u{feff}').trim();
@@ -451,10 +494,58 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
             if in_desktop_entry {
                 flush_pending(&mut out, &mut pending);
             }
+            if current_action.is_some() {
+                flush_pending(&mut out, &mut action_pending);
+            }
             in_desktop_entry = trimmed == "[Desktop Entry]";
             found_group |= in_desktop_entry;
+            current_action = action_id_of_group(trimmed)
+                .and_then(|id| old.actions_groups.iter().position(|group| group.id == id));
+            if let Some(index) = current_action {
+                action_pending.clear();
+                action_removals.clear();
+                let (old_action, new_action) =
+                    (&old.actions_groups[index], &new.actions_groups[index]);
+                macro_rules! update_action_string {
+                    ($field:ident, $key:literal) => {
+                        if new_action.$field != old_action.$field {
+                            if new_action.$field.trim().is_empty() {
+                                action_removals.push($key);
+                            } else {
+                                action_pending.push(($key, encode_string(&new_action.$field)));
+                            }
+                        }
+                    };
+                }
+                update_action_string!(name, "Name");
+                update_action_string!(icon, "Icon");
+                if new_action.exec != old_action.exec {
+                    action_pending.push(("Exec", new_action.exec.clone()));
+                }
+            }
             out.push(line.clone());
             continue;
+        }
+
+        if let Some(_) = current_action
+            && let Some((key, _)) = line.split_once('=')
+        {
+            let key = key.trim();
+            if let Some(position) = action_removals
+                .iter()
+                .position(|removed_key| *removed_key == key)
+            {
+                action_removals.remove(position);
+                continue;
+            }
+            if let Some(position) = action_pending
+                .iter()
+                .position(|(pending_key, _)| *pending_key == key)
+            {
+                let (_, value) = action_pending.remove(position);
+                out.push(format!("{key}={value}"));
+                continue;
+            }
         }
 
         if in_desktop_entry && let Some((key, _)) = line.split_once('=') {
@@ -480,6 +571,10 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
         flush_pending(&mut out, &mut pending);
     }
 
+    if current_action.is_some() {
+        flush_pending(&mut out, &mut action_pending);
+    }
+
     if !found_group {
         if out.iter().any(|line| !line.trim().is_empty()) {
             out.push(String::new());
@@ -493,6 +588,12 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
         rendered.push_str(newline);
     }
     rendered
+}
+
+/// The action id in a `[Desktop Action <id>]` header, or `None`.
+fn action_id_of_group(header: &str) -> Option<&str> {
+    let inner = header.trim_start_matches('[').trim_end_matches(']');
+    inner.strip_prefix("Desktop Action ")
 }
 
 fn flush_pending(out: &mut Vec<String>, pending: &mut Vec<(&'static str, String)>) {
@@ -644,6 +745,39 @@ mod tests {
         // The localized name and action name were not touched.
         assert_eq!(rendered.matches("Name[de]=Alter Name").count(), 1);
         assert_eq!(rendered.matches("Name=New Document").count(), 1);
+        assert_eq!(reparsed.actions_groups, new.actions_groups);
+    }
+
+    #[test]
+    fn action_groups_round_trip_and_edits_stay_in_their_group() {
+        let raw = "# Keep this comment\n[Desktop Entry]\nType=Application\nName=App\nExec=app\nActions=NewWindow;OpenFolder;\n\n# First action\n[Desktop Action NewWindow]\n# Keep inner comment\nName=Old Window\nName[de]=Alt\nExec=app --new\nIcon=old-icon\nX-Custom=keep-me\n\n[Desktop Action OpenFolder]\nName=Open Folder\nExec=app --folder\n";
+        let old = parse_fields(raw).unwrap();
+        assert_eq!(old.actions_groups.len(), 2);
+        assert_eq!(old.actions_groups[0].id, "NewWindow");
+        assert_eq!(old.actions_groups[0].name, "Old Window");
+        assert_eq!(old.actions_groups[0].exec, "app --new");
+        assert_eq!(old.actions_groups[0].icon, "old-icon");
+        assert_eq!(old.actions_groups[1].id, "OpenFolder");
+        let mut new = old.clone();
+        new.actions_groups[0].name = "New Window".to_owned();
+        new.actions_groups[0].exec = "app --window %U".to_owned();
+        new.actions_groups[0].icon.clear();
+        new.actions_groups[1].name = "Open the folder".to_owned();
+        let rendered = render_fields(raw, &old, &new);
+        assert!(rendered.starts_with("# Keep this comment\n"));
+        assert!(
+            rendered
+                .contains("\n# First action\n[Desktop Action NewWindow]\n# Keep inner comment\n")
+        );
+        assert!(rendered.contains("\nName=New Window\nName[de]=Alt\n"));
+        assert!(rendered.contains("\nExec=app --window %U\n"));
+        assert!(!rendered.contains("Icon=old-icon"));
+        assert!(rendered.contains("\nX-Custom=keep-me\n"));
+        assert!(
+            rendered
+                .contains("[Desktop Action OpenFolder]\nName=Open the folder\nExec=app --folder\n")
+        );
+        assert_eq!(parse_fields(&rendered).unwrap(), new);
     }
 
     #[test]

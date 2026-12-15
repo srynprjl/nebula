@@ -36,7 +36,7 @@ You can search entries, open one entry, change its fields, and save your changes
 - **Fast search** — Find entries by name, ID, command, icon, categories, or keywords.
 - **System and local views** — See system files, local files, and local overrides clearly.
 - **Safe saving** — Local files are saved atomically. Read-only system files become local overrides.
-- **Preserved file content** — Comments, localized names, extra actions, and unknown keys stay in the file.
+- **Preserved file content** — Comments, localized names, and unknown keys stay in the file.
 - **Icon support** — Theme icons and image paths work. PNG, JPEG, GIF, WebP, TIFF, BMP, ICO, and SVG files are supported.
 - **Native look** — The app uses libcosmic, so it follows your desktop theme and accent colors.
 - **Smooth rendering** — Icon handles are cached, so the grid does not reread icon files on every redraw.
@@ -53,7 +53,7 @@ You can change:
 - Categories
 - Keywords
 - MIME types
-- Actions (list only; the [Desktop Action] groups stay in the file)
+- Actions (list, plus Name, Command, and Icon for each [Desktop Action] group)
 - Only show in / Not show in
 - Command
 - Test command (TryExec)
