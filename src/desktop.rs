@@ -366,6 +366,9 @@ pub fn parse_fields(raw: &str) -> Option<EntryFields> {
 /// the file's line endings being normalized to its existing style.
 pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String {
     let mut pending: Vec<(&'static str, String)> = Vec::new();
+    // Keys the user cleared. Their line is removed from the file.
+    // No empty `Key=` line is written for them.
+    let mut removals: Vec<&'static str> = Vec::new();
 
     macro_rules! update_string {
         ($field:ident, $key:literal) => {
@@ -375,21 +378,34 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
         };
     }
 
+    // Optional keys: a cleared value removes the line from the file.
+    macro_rules! update_optional_string {
+        ($field:ident, $key:literal) => {
+            if new.$field != old.$field {
+                if new.$field.trim().is_empty() {
+                    removals.push($key);
+                } else {
+                    pending.push(($key, encode_string(&new.$field)));
+                }
+            }
+        };
+    }
+
     update_string!(name, "Name");
-    update_string!(generic_name, "GenericName");
-    update_string!(comment, "Comment");
-    update_string!(version, "Version");
-    update_string!(try_exec, "TryExec");
+    update_optional_string!(generic_name, "GenericName");
+    update_optional_string!(comment, "Comment");
+    update_optional_string!(version, "Version");
+    update_optional_string!(try_exec, "TryExec");
     update_string!(exec, "Exec");
-    update_string!(icon, "Icon");
-    update_string!(categories, "Categories");
-    update_string!(keywords, "Keywords");
-    update_string!(mime_type, "MimeType");
-    update_string!(actions, "Actions");
-    update_string!(working_dir, "Path");
-    update_string!(startup_wm_class, "StartupWMClass");
-    update_string!(only_show_in, "OnlyShowIn");
-    update_string!(not_show_in, "NotShowIn");
+    update_optional_string!(icon, "Icon");
+    update_optional_string!(categories, "Categories");
+    update_optional_string!(keywords, "Keywords");
+    update_optional_string!(mime_type, "MimeType");
+    update_optional_string!(actions, "Actions");
+    update_optional_string!(working_dir, "Path");
+    update_optional_string!(startup_wm_class, "StartupWMClass");
+    update_optional_string!(only_show_in, "OnlyShowIn");
+    update_optional_string!(not_show_in, "NotShowIn");
 
     if new.terminal != old.terminal {
         pending.push(("Terminal", bool_value(new.terminal).to_owned()));
@@ -443,6 +459,10 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
 
         if in_desktop_entry && let Some((key, _)) = line.split_once('=') {
             let key = key.trim();
+            if let Some(position) = removals.iter().position(|removed_key| *removed_key == key) {
+                removals.remove(position);
+                continue;
+            }
             if let Some(position) = pending
                 .iter()
                 .position(|(pending_key, _)| *pending_key == key)
@@ -713,6 +733,25 @@ mod tests {
         assert!(rendered.contains("\nDBusActivatable=false\n"));
         assert!(rendered.contains("\nStartupNotify=false\n"));
         assert!(rendered.contains("\nMimeType=image/png;\n"));
+        assert!(rendered.contains("[Desktop Action NewWindow]\nName=New Window\nExec=app --new\n"));
+        assert_eq!(parse_fields(&rendered).unwrap(), new);
+    }
+
+    #[test]
+    fn cleared_spec_fields_remove_their_line() {
+        let raw = "# Keep this comment\n[Desktop Entry]\nType=Application\nVersion=1.1\nName=App\nExec=app\nOnlyShowIn=COSMIC;\nMimeType=text/plain;\n\n[Desktop Action NewWindow]\nName=New Window\nExec=app --new\n";
+        let old = parse_fields(raw).unwrap();
+        let mut new = old.clone();
+        new.version.clear();
+        new.only_show_in.clear();
+        new.mime_type.clear();
+        let rendered = render_fields(raw, &old, &new);
+        assert!(!rendered.contains("Version="));
+        assert!(!rendered.contains("OnlyShowIn="));
+        assert!(!rendered.contains("MimeType="));
+        assert!(!rendered.contains("Version=\n"));
+        assert!(rendered.starts_with("# Keep this comment\n"));
+        assert!(rendered.contains("\nName=App\n"));
         assert!(rendered.contains("[Desktop Action NewWindow]\nName=New Window\nExec=app --new\n"));
         assert_eq!(parse_fields(&rendered).unwrap(), new);
     }
