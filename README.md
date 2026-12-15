@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/new_ss.png" width="860" alt="Nebula window">
+  <img src="docs/screenshot.png" width="860" alt="Nebula window">
 </p>
 
 ## What it does
