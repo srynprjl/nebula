@@ -715,36 +715,47 @@ impl AppModel {
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
-        let mut list = widget::list::list_column::<Message>()
-            .list_item_padding([space.space_xxs, space.space_xs]);
+        const GRID_COLUMNS: usize = 3;
+        let mut grid = widget::grid::<Message>()
+            .column_spacing(space.space_xs as u16)
+            .row_spacing(space.space_xs as u16)
+            .width(Length::Shrink)
+            .max_width(320.0);
 
-        for entry in &entries {
+        for (index, entry) in entries.iter().enumerate() {
+            if index > 0 && index % GRID_COLUMNS == 0 {
+                grid = grid.insert_row();
+            }
+
             let key = entry.key();
             let selected = self.selected.as_ref() == Some(&key);
             let mut caption = source_caption(entry, page, &system_ids, &local_ids).to_owned();
             if !entry.fields.visible() {
                 caption.push_str(" · Hidden");
             }
-            caption.push_str(" · ");
-            caption.push_str(entry.id());
 
-            let content = widget::row::with_capacity(2)
-                .push(app_icon(&entry.fields.icon, 32))
+            let cell = widget::column::with_capacity(2)
+                .push(app_icon(&entry.fields.icon, 42))
                 .push(
-                    widget::column::with_capacity(2)
-                        .push(widget::text::body(entry.display_name()))
-                        .push(widget::text::caption(caption))
-                        .spacing(2)
+                    widget::text::caption(entry.display_name())
+                        .align_x(Horizontal::Center)
                         .width(Length::Fill),
                 )
-                .spacing(space.space_xs)
-                .align_y(Alignment::Center)
+                .push(
+                    widget::text::caption(caption)
+                        .align_x(Horizontal::Center)
+                        .width(Length::Fill),
+                )
+                .spacing(2)
+                .align_x(Horizontal::Center)
                 .width(Length::Fill);
 
-            list = list.add(
-                widget::list::button(content)
+            grid = grid.push(
+                widget::button::custom(cell)
                     .on_press(Message::Select(key))
-                    .selected(selected),
+                    .selected(selected)
+                    .padding(space.space_xs)
+                    .width(Length::Fixed(104.0)),
             );
         }
 
@@ -775,7 +786,7 @@ impl AppModel {
             .align_y(Vertical::Center)
             .into()
         } else {
-            widget::scrollable::vertical(list.into_element())
+            widget::scrollable::vertical(grid)
                 .height(Length::Fill)
                 .into()
         };
