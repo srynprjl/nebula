@@ -151,6 +151,12 @@ pub enum Message {
     SetTerminal(bool),
     Save,
     SaveLocal,
+    SaveAll,
+    SaveAndClose,
+    CloseRequested,
+    CloseWithoutSaving,
+    CancelClose,
+    DiscardAll,
     Revert,
     Delete,
     ConfirmDelete,
@@ -163,6 +169,7 @@ pub enum Message {
 pub enum MenuAction {
     Refresh,
     Save,
+    SaveAll,
     Revert,
     ShowAll,
     ShowSystem,
@@ -177,6 +184,7 @@ impl menu::action::MenuAction for MenuAction {
         match self {
             Self::Refresh => Message::Refresh,
             Self::Save => Message::Save,
+            Self::SaveAll => Message::SaveAll,
             Self::Revert => Message::Revert,
             Self::ShowAll => Message::GoTo(Page::All),
             Self::ShowSystem => Message::GoTo(Page::System),
@@ -282,6 +290,10 @@ pub struct AppModel {
     /// Move hidden entries after visible entries. On by default.
     group_hidden_apps: bool,
     sort_mode: SortMode,
+    /// Edit drafts kept when the user switches away. Empty after a save.
+    drafts: HashMap<EntryKey, Form>,
+    confirm_close: bool,
+    close_after_save: bool,
     status: Option<Status>,
     confirm_delete: bool,
 }
@@ -358,6 +370,9 @@ impl cosmic::Application for AppModel {
             query: String::new(),
             group_hidden_apps: true,
             sort_mode: SortMode::NameAsc,
+            drafts: HashMap::new(),
+            confirm_close: false,
+            close_after_save: false,
             status,
             confirm_delete: false,
         };
@@ -375,6 +390,7 @@ impl cosmic::Application for AppModel {
                     vec![
                         menu::Item::Button("Refresh", None, MenuAction::Refresh),
                         menu::Item::Button("Save changes", None, MenuAction::Save),
+                        menu::Item::Button("Save all changes", None, MenuAction::SaveAll),
                         menu::Item::Button("Revert changes", None, MenuAction::Revert),
                     ],
                 ),
@@ -396,6 +412,15 @@ impl cosmic::Application for AppModel {
         vec![menu_bar.into()]
     }
 
+    fn on_app_exit(&mut self) -> Option<Self::Message> {
+        if self.has_unsaved() {
+            self.confirm_close = true;
+            Some(Message::CloseRequested)
+        } else {
+            None
+        }
+    }
+
     fn nav_model(&self) -> Option<&nav_bar::Model> {
         Some(&self.nav)
     }
@@ -410,6 +435,10 @@ impl cosmic::Application for AppModel {
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
+        if self.confirm_close {
+            return self.view_close_prompt();
+        }
+
         let page = self.active_page();
         if page == Page::About {
             return self.view_about();
@@ -456,6 +485,7 @@ impl cosmic::Application for AppModel {
                     self.status = None;
                     self.confirm_delete = false;
                 }
+                self.sync_draft();
             }
             Message::SetVisible(visible) => {
                 if let Some(form) = &mut self.form {
@@ -463,6 +493,7 @@ impl cosmic::Application for AppModel {
                     self.status = None;
                     self.confirm_delete = false;
                 }
+                self.sync_draft();
             }
             Message::SetTerminal(terminal) => {
                 if let Some(form) = &mut self.form {
@@ -470,6 +501,7 @@ impl cosmic::Application for AppModel {
                     self.status = None;
                     self.confirm_delete = false;
                 }
+                self.sync_draft();
             }
             Message::Save => {
                 self.save(false);
@@ -478,6 +510,45 @@ impl cosmic::Application for AppModel {
             Message::SaveLocal => {
                 self.save(true);
                 return self.update_title();
+            }
+            Message::SaveAll => {
+                self.save_all(false);
+                return self.update_title();
+            }
+            Message::SaveAndClose => {
+                self.close_after_save = true;
+                self.save_all(true);
+                if !self.has_unsaved() {
+                    self.confirm_close = false;
+                    return self.close_window();
+                }
+                self.close_after_save = false;
+                return self.update_title();
+            }
+            Message::CloseRequested => {
+                self.confirm_close = self.has_unsaved();
+            }
+            Message::CloseWithoutSaving => {
+                self.drafts.clear();
+                self.confirm_close = false;
+                self.close_after_save = false;
+                return self.close_window();
+            }
+            Message::CancelClose => {
+                self.confirm_close = false;
+                self.close_after_save = false;
+            }
+            Message::DiscardAll => {
+                self.drafts.clear();
+                self.confirm_close = false;
+                self.close_after_save = false;
+                if let Some(key) = self.selected.clone()
+                    && !self.load_entry_fresh(key)
+                {
+                    self.selected = None;
+                    self.form = None;
+                }
+                self.status = Some(Status::info("All unsaved changes were discarded."));
             }
             Message::Revert => self.revert(),
             Message::Delete => {
@@ -538,10 +609,58 @@ impl AppModel {
     }
 
     fn on_page_changed(&mut self) {
+        self.stash_form();
         self.selected = None;
         self.form = None;
         self.status = None;
         self.confirm_delete = false;
+    }
+
+    fn has_unsaved(&self) -> bool {
+        self.drafts.values().any(|form| form.dirty())
+    }
+
+    fn unsaved_count(&self) -> usize {
+        self.drafts.values().filter(|form| form.dirty()).count()
+    }
+
+    fn draft_dirty(&self, key: EntryKey) -> bool {
+        let open = self
+            .form
+            .as_ref()
+            .filter(|form| form.key == key && form.dirty());
+        open.is_some() || self.drafts.get(&key).is_some_and(|form| form.dirty())
+    }
+
+    /// Store the now-open form in the drafts when it changed.
+    /// Call this before you load a different app.
+    fn stash_form(&mut self) {
+        if let Some(form) = &self.form
+            && form.dirty()
+        {
+            self.drafts.insert(form.key.clone(), form.clone());
+        }
+    }
+
+    /// Keep only dirty drafts in the map. Clear a draft that is clean.
+    fn sync_draft(&mut self) {
+        let dirty = self.form.as_ref().is_some_and(|form| form.dirty());
+        match (&self.form, dirty) {
+            (Some(form), true) => {
+                self.drafts.insert(form.key.clone(), form.clone());
+            }
+            (Some(form), false) => {
+                self.drafts.remove(&form.key);
+            }
+            (None, _) => {}
+        }
+    }
+
+    fn close_window(&self) -> Task<cosmic::Action<Message>> {
+        match self.core.main_window_id() {
+            Some(id) => cosmic::iced::window::close(id),
+            None => Task::none(),
+        }
     }
 
     /// Put hidden entries after visible entries when the option is on.
@@ -559,6 +678,28 @@ impl AppModel {
     }
 
     fn load_entry(&mut self, key: EntryKey) -> bool {
+        if let Some(draft) = self.drafts.get(&key).cloned() {
+            if self.entries.iter().any(|entry| entry.key() == key) {
+                self.form = Some(draft);
+                self.selected = Some(key);
+                return true;
+            }
+            self.drafts.remove(&key);
+        }
+        let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.key() == key)
+            .cloned()
+        else {
+            return false;
+        };
+        self.form = Some(Form::from_entry(&entry));
+        self.selected = Some(key);
+        true
+    }
+
+    fn load_entry_fresh(&mut self, key: EntryKey) -> bool {
         let Some(entry) = self
             .entries
             .iter()
@@ -573,6 +714,7 @@ impl AppModel {
     }
 
     fn select(&mut self, key: EntryKey) {
+        self.stash_form();
         if self.load_entry(key) {
             self.status = None;
             self.confirm_delete = false;
@@ -580,6 +722,7 @@ impl AppModel {
     }
 
     fn refresh(&mut self, announce: bool) {
+        self.stash_form();
         let selected = self.selected.clone();
         let had_warning = !self.system_dir.exists() && !self.user_dir.exists();
         self.reload_entries();
@@ -617,8 +760,9 @@ impl AppModel {
         let Some(key) = self.selected.clone() else {
             return;
         };
+        self.drafts.remove(&key);
         self.confirm_delete = false;
-        if self.load_entry(key) {
+        if self.load_entry_fresh(key) {
             self.status = Some(Status::info("Changes reverted."));
         }
     }
@@ -627,83 +771,146 @@ impl AppModel {
         let Some(form) = self.form.clone() else {
             return;
         };
+        self.drafts.remove(&form.key);
+        self.save_form(form, force_local);
+        self.sync_draft();
+    }
 
-        if form.fields.name.trim().is_empty() {
-            self.status = Some(Status::error(
-                "Name cannot be empty. Changes were not saved.",
-            ));
+    fn save_all(&mut self, for_close: bool) {
+        self.stash_form();
+        let keys: Vec<EntryKey> = self.drafts.keys().cloned().collect();
+        if keys.is_empty() {
+            if for_close {
+                self.confirm_close = false;
+            }
+            self.status = Some(Status::info("No unsaved changes."));
             return;
         }
-        if form.fields.name.contains('\n') || form.fields.name.contains('\r') {
-            self.status = Some(Status::error(
-                "Name must be a single line. Changes were not saved.",
-            ));
-            return;
-        }
-
-        let content = desktop::render_fields(&form.raw, &form.original, &form.fields);
-        let save_local = force_local || form.key.source == Source::Local;
-
-        if !save_local {
-            let had_local_override = self.entries.iter().any(|entry| {
-                entry.source == Source::Local && entry.file_name == form.key.file_name
-            });
-            match desktop::write_entry(&form.path, &content, false) {
+        let mut errors: Vec<String> = Vec::new();
+        let mut saved_files = 0usize;
+        for key in &keys {
+            let Some(form) = self.drafts.remove(key) else {
+                continue;
+            };
+            match self.save_form_quiet(&form, false) {
                 Ok(()) => {
-                    self.reload_entries();
-                    self.load_entry(form.key.clone());
-                    self.confirm_delete = false;
-                    let mut message = format!("Saved to {}.", form.path.display());
-                    if had_local_override {
-                        message.push_str(" A local override still takes precedence.");
-                    }
-                    self.status = Some(Status::success(message));
-                    return;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    // Fall through and save a local override instead.
+                    saved_files += 1;
                 }
                 Err(error) => {
-                    self.status = Some(Status::error(format!(
-                        "Could not save {}: {error}",
-                        form.path.display()
-                    )));
-                    return;
+                    self.drafts.insert(key.clone(), form);
+                    errors.push(error);
                 }
             }
         }
+        self.reload_entries();
+        if let Some(selected) = self.selected.clone() {
+            self.load_entry(selected);
+        }
+        self.confirm_delete = false;
+        if errors.is_empty() {
+            self.status = Some(Status::success(format!(
+                "Saved {saved_files} {}. ",
+                if saved_files == 1 { "app" } else { "apps" }
+            )));
+            if for_close {
+                self.confirm_close = false;
+            }
+        } else {
+            self.status = Some(Status::error(format!(
+                "Saved {saved_files} of {}. Not saved: {}",
+                keys.len(),
+                errors.join(" ")
+            )));
+            if for_close {
+                self.confirm_close = false;
+                self.close_after_save = false;
+            }
+        }
+    }
 
-        let local_path = self.user_dir.join(&form.key.file_name);
-        let local_key = EntryKey {
-            source: Source::Local,
-            file_name: form.key.file_name.clone(),
-        };
-        match desktop::write_entry(&local_path, &content, true) {
-            Ok(()) => {
-                let switch_to_local = self.active_page() == Page::System;
-                self.reload_entries();
-                self.load_entry(local_key);
-                self.confirm_delete = false;
-                if switch_to_local && let Some(id) = self.nav_id_for(Page::Local) {
-                    self.nav.activate(id);
-                }
-                let message = if form.key.source == Source::System {
-                    format!(
-                        "Saved as a local override in {}. The system file was not changed.",
-                        local_path.display()
-                    )
-                } else {
-                    format!("Saved to {}.", local_path.display())
-                };
-                self.status = Some(Status::success(message));
+    /// Save one form and set `status`. Used by the Save button.
+    fn save_form(&mut self, form: Form, force_local: bool) {
+        let result = self.savewrite(&form, force_local);
+        match result {
+            Ok(saved_path) => {
+                self.finish_save(&form, &saved_path, force_local);
             }
             Err(error) => {
-                self.status = Some(Status::error(format!(
-                    "Could not save {}: {error}",
-                    local_path.display()
-                )));
+                self.status = Some(Status::error(error));
             }
         }
+    }
+
+    /// Save one form without a status line. Used by Save all.
+    fn save_form_quiet(&mut self, form: &Form, force_local: bool) -> Result<(), String> {
+        self.savewrite(form, force_local).map(|_| ())
+    }
+
+    fn savewrite(&self, form: &Form, force_local: bool) -> Result<std::path::PathBuf, String> {
+        if form.fields.name.trim().is_empty() {
+            return Err("Name cannot be empty. Changes were not saved.".to_owned());
+        }
+        if form.fields.name.contains('\n') || form.fields.name.contains('\r') {
+            return Err("Name must be a single line. Changes were not saved.".to_owned());
+        }
+        let content = desktop::render_fields(&form.raw, &form.original, &form.fields);
+        let save_local = force_local || form.key.source == Source::Local;
+        if !save_local {
+            match desktop::write_entry(&form.path, &content, false) {
+                Ok(()) => return Ok(form.path.clone()),
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(error) => {
+                    return Err(format!("Could not save {}: {error}", form.path.display()));
+                }
+            }
+        }
+        let local_path = self.user_dir.join(&form.key.file_name);
+        match desktop::write_entry(&local_path, &content, true) {
+            Ok(()) => Ok(local_path),
+            Err(error) => Err(format!("Could not save {}: {error}", local_path.display())),
+        }
+    }
+
+    fn finish_save(&mut self, form: &Form, saved_path: &Path, force_local: bool) {
+        let was_system = form.key.source == Source::System;
+        let had_local_override = self
+            .entries
+            .iter()
+            .any(|entry| entry.source == Source::Local && entry.file_name == form.key.file_name);
+        let _ = force_local;
+        self.reload_entries();
+        self.drafts.remove(&form.key);
+        let reload_key = if was_system && saved_path != form.path {
+            EntryKey {
+                source: Source::Local,
+                file_name: form.key.file_name.clone(),
+            }
+        } else {
+            form.key.clone()
+        };
+        self.load_entry_fresh(reload_key.clone());
+        self.confirm_delete = false;
+        if reload_key.source == Source::Local
+            && was_system
+            && self.active_page() == Page::System
+            && let Some(id) = self.nav_id_for(Page::Local)
+        {
+            self.nav.activate(id);
+        }
+        let message = if was_system && saved_path != form.path {
+            format!(
+                "Saved as a local override in {}. The system file was not changed.",
+                saved_path.display()
+            )
+        } else if had_local_override && was_system {
+            format!(
+                "Saved to {}. A local override still takes precedence.",
+                saved_path.display()
+            )
+        } else {
+            format!("Saved to {}.", saved_path.display())
+        };
+        self.status = Some(Status::success(message));
     }
 
     fn delete_local(&mut self) {
@@ -716,6 +923,7 @@ impl AppModel {
         }
 
         self.confirm_delete = false;
+        self.drafts.remove(&form.key);
         match fs::remove_file(&form.path) {
             Ok(()) => {
                 let was_on_local_page = self.active_page() == Page::Local;
@@ -753,6 +961,75 @@ impl AppModel {
                 )));
             }
         }
+    }
+
+    fn view_close_prompt(&self) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing();
+        let count = self.unsaved_count();
+        let names = self.unsaved_names();
+        let detail = if names.is_empty() {
+            format!(
+                "You have {count} unsaved change{}.",
+                if count == 1 { "" } else { "s" }
+            )
+        } else {
+            format!(
+                "You have unsaved changes in {} app{}: {}.",
+                count,
+                if count == 1 { "" } else { "s" },
+                names
+            )
+        };
+        let card = widget::column::with_capacity(4)
+            .push(widget::icon::from_name("dialog-warning-symbolic").size(48))
+            .push(widget::text::title2("Close without saving?"))
+            .push(widget::text::body(detail))
+            .push(
+                widget::row::with_capacity(3)
+                    .push(widget::button::standard("Cancel").on_press(Message::CancelClose))
+                    .push(
+                        widget::button::destructive("Discard all and close")
+                            .on_press(Message::CloseWithoutSaving),
+                    )
+                    .push(
+                        widget::button::suggested("Save all and close")
+                            .on_press(Message::SaveAndClose),
+                    )
+                    .spacing(space.space_xs)
+                    .align_y(Alignment::Center),
+            )
+            .spacing(space.space_s)
+            .align_x(Alignment::Center)
+            .width(Length::Fill);
+        widget::container(
+            widget::container(card)
+                .class(cosmic::theme::Container::Card)
+                .padding(space.space_l)
+                .width(Length::Fixed(520.0)),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center)
+        .into()
+    }
+
+    fn unsaved_names(&self) -> String {
+        let mut names: Vec<String> = self
+            .drafts
+            .values()
+            .filter(|form| form.dirty())
+            .map(|form| {
+                let name = form.fields.name.trim();
+                if name.is_empty() {
+                    form.key.file_name.clone()
+                } else {
+                    format!("{} ({})", name, form.key.file_name)
+                }
+            })
+            .collect();
+        names.sort_by_key(|name| name.to_lowercase());
+        names.join(", ")
     }
 
     fn view_about(&self) -> Element<'_, Message> {
@@ -866,6 +1143,9 @@ impl AppModel {
                 if !entry.fields.visible() {
                     caption.push_str(" · Hidden");
                 }
+                if self.draft_dirty(key.clone()) {
+                    caption.push_str(" · Unsaved");
+                }
 
                 let cell = widget::column::with_capacity(3)
                     .push(app_icon(&entry.fields.icon, 42))
@@ -926,13 +1206,34 @@ impl AppModel {
                 .height(Length::Fill)
                 .into()
         };
+        let unsaved = self.unsaved_count();
+        let drafts_row = if unsaved > 0 {
+            let label = format!(
+                "{} unsaved change{}",
+                unsaved,
+                if unsaved == 1 { "" } else { "s" }
+            );
+            widget::row::with_capacity(4)
+                .push(widget::text::caption(format!(
+                    "{label}. They stay open when you switch apps."
+                )))
+                .push(widget::space::horizontal())
+                .push(widget::button::text("Save all").on_press(Message::SaveAll))
+                .push(widget::button::text("Discard all").on_press(Message::DiscardAll))
+                .spacing(space.space_xs)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+        } else {
+            widget::row::with_capacity(0).width(Length::Fill)
+        };
 
-        let sidebar = widget::column::with_capacity(7)
+        let sidebar = widget::column::with_capacity(8)
             .push(widget::text::title3(page.title()))
             .push(search)
             .push(count_row)
             .push(sort_row)
             .push(hidden_row)
+            .push(drafts_row)
             .push(list_area)
             .spacing(space.space_s)
             .width(Length::Fill)
