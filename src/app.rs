@@ -1241,12 +1241,20 @@ impl AppModel {
             for entry in chunk {
                 let key = entry.key();
                 let selected = self.selected.as_ref() == Some(&key);
-                let mut caption = source_caption(entry, page, &system_ids, &local_ids).to_owned();
+                let kind = source_kind(entry, &system_ids, &local_ids);
+
+                // Small badges under the icon. The word stays away, but
+                // a tooltip still tells you what the symbol means.
+                let mut badges = widget::row::with_capacity(3)
+                    .push(kind.badge(12))
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill);
                 if !entry.fields.visible() {
-                    caption.push_str(" · Hidden");
+                    badges = badges.push(badge_icon("view-hidden-symbolic", "Hidden app"));
                 }
                 if self.draft_dirty(key.clone()) {
-                    caption.push_str(" · Unsaved");
+                    badges = badges.push(badge_icon("emblem-ok-symbolic", "Unsaved changes"));
                 }
 
                 let cell = widget::column::with_capacity(3)
@@ -1256,11 +1264,7 @@ impl AppModel {
                             .align_x(Horizontal::Center)
                             .width(Length::Fill),
                     )
-                    .push(
-                        widget::text::caption(caption)
-                            .align_x(Horizontal::Center)
-                            .width(Length::Fill),
-                    )
+                    .push(badges)
                     .spacing(2)
                     .align_x(Horizontal::Center)
                     .width(Length::Fill);
@@ -1376,13 +1380,18 @@ impl AppModel {
             .iter()
             .any(|entry| entry.source == Source::Local && entry.file_name == form.key.file_name);
 
-        let source_text = if form.is_new {
-            "New local file"
+        let kind = if form.is_new {
+            SourceKind::New
         } else {
-            match (form.key.source, has_system_copy) {
-                (Source::System, _) => "System file",
-                (Source::Local, true) => "Local override",
-                (Source::Local, false) => "Local file",
+            match form.key.source {
+                Source::System => SourceKind::System,
+                Source::Local => {
+                    if has_system_copy {
+                        SourceKind::Override
+                    } else {
+                        SourceKind::Local
+                    }
+                }
             }
         };
 
@@ -1406,12 +1415,18 @@ impl AppModel {
 
         let meta = widget::column::with_capacity(3)
             .push(title_row)
-            .push(widget::text::caption(format!(
-                "{} · {} · {}",
-                form.key.file_name,
-                source_text,
-                form.key.source.label()
-            )))
+            .push(
+                widget::row::with_capacity(3)
+                    .push(kind.badge(16))
+                    .push(widget::text::caption(format!(
+                        "{} · {}",
+                        form.key.file_name,
+                        form.key.source.label()
+                    )))
+                    .spacing(space.space_xs)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+            )
             .push(widget::text::caption(form.path.display().to_string()))
             .spacing(2)
             .width(Length::Fill);
@@ -1744,28 +1759,85 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-fn source_caption(
+/// The kind of file behind an entry.
+#[derive(Clone, Copy)]
+enum SourceKind {
+    /// A system file in `/usr/share/applications`.
+    System,
+    /// A local file with no system file of the same name.
+    Local,
+    /// A local file that replaces a system file of the same name.
+    Override,
+    /// A system file that has a local file of the same name.
+    Overridden,
+    /// A new local file that has no file on disk yet.
+    New,
+}
+
+impl SourceKind {
+    /// Icon name for this kind (COSMIC/Adwaita symbolic icons).
+    fn icon_name(self) -> &'static str {
+        match self {
+            Self::System | Self::Overridden => "computer-symbolic",
+            Self::Local => "user-home-symbolic",
+            Self::Override => "document-edit-symbolic",
+            Self::New => "document-new-symbolic",
+        }
+    }
+
+    /// Words for this kind. Shown as a tooltip only.
+    fn label(self) -> &'static str {
+        match self {
+            Self::System => "System file",
+            Self::Local => "Local file",
+            Self::Override => "Local override",
+            Self::Overridden => "System file, overridden locally",
+            Self::New => "New local file",
+        }
+    }
+
+    /// Small symbol for this kind, with the label as a tooltip.
+    fn badge(self, size: u16) -> Element<'static, Message> {
+        widget::tooltip(
+            widget::icon::from_name(self.icon_name()).size(size),
+            widget::text::caption(self.label()),
+            widget::tooltip::Position::Top,
+        )
+        .into()
+    }
+}
+
+/// Small symbol with a word as a tooltip.
+fn badge_icon(name: &'static str, label: &'static str) -> Element<'static, Message> {
+    widget::tooltip(
+        widget::icon::from_name(name).size(12),
+        widget::text::caption(label),
+        widget::tooltip::Position::Top,
+    )
+    .into()
+}
+
+/// Work out the kind of file behind an entry.
+fn source_kind(
     entry: &DesktopEntry,
-    page: Page,
     system_ids: &HashSet<&str>,
     local_ids: &HashSet<&str>,
-) -> &'static str {
-    match (page, entry.source) {
-        (Page::All, Source::Local) if system_ids.contains(entry.file_name.as_str()) => {
-            "Local override"
+) -> SourceKind {
+    match entry.source {
+        Source::System => {
+            if local_ids.contains(entry.file_name.as_str()) {
+                SourceKind::Overridden
+            } else {
+                SourceKind::System
+            }
         }
-        (Page::All, Source::Local) => "Local file",
-        (Page::All, Source::System) => "System file",
-        (Page::Local, Source::Local) if system_ids.contains(entry.file_name.as_str()) => {
-            "Local override"
+        Source::Local => {
+            if system_ids.contains(entry.file_name.as_str()) {
+                SourceKind::Override
+            } else {
+                SourceKind::Local
+            }
         }
-        (Page::Local, Source::Local) => "Local file",
-        (Page::System, Source::System) if local_ids.contains(entry.file_name.as_str()) => {
-            "System file · overridden locally"
-        }
-        (Page::System, Source::System) => "System file",
-        _ if entry.source == Source::System => "System file",
-        _ => "Local file",
     }
 }
 
