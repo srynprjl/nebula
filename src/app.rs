@@ -13,6 +13,7 @@ use cosmic::widget::icon::Handle;
 use cosmic::widget::{self, about::About, icon, menu, nav_bar};
 
 use crate::desktop::{self, DesktopEntry, EntryFields, EntryKey, Source};
+use crate::icons::{self, ThemeIcons};
 use std::cmp::Ordering;
 
 const APP_ID: &str = "dev.sysnefo.Nebula";
@@ -178,6 +179,16 @@ pub enum Message {
     Select(EntryKey),
     Field(Field, String),
     ActionField(usize, ActionField, String),
+    BrowseIcons(IconTarget),
+    IconSearchChanged(String),
+    IconThemeSelected(usize),
+    PickIcon(PickedIconName),
+    CloseIconBrowser,
+    ChooseIconFile(IconTarget),
+    IconFileDirChanged(String),
+    OpenIconFolder(PathBuf),
+    PickIconFile(PathBuf),
+    CloseIconFiles,
     SetVisible(bool),
     SetTerminal(bool),
     SetDBusActivatable(bool),
@@ -370,6 +381,8 @@ pub struct AppModel {
     allow_exit: bool,
     status: Option<Status>,
     confirm_delete: bool,
+    icon_browser: Option<IconBrowser>,
+    icon_files: Option<IconFiles>,
 }
 
 impl cosmic::Application for AppModel {
@@ -460,6 +473,8 @@ impl cosmic::Application for AppModel {
             allow_exit: false,
             status,
             confirm_delete: false,
+            icon_browser: None,
+            icon_files: None,
         };
         app.set_header_title(WINDOW_TITLE.to_owned());
         let command = app.update_title();
@@ -553,6 +568,12 @@ impl cosmic::Application for AppModel {
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
+        if let Some(browser) = &self.icon_browser {
+            return self.view_icon_browser(browser);
+        }
+        if let Some(files) = &self.icon_files {
+            return self.view_icon_files(files);
+        }
         if self.confirm_close {
             return self.view_close_prompt();
         }
@@ -614,6 +635,83 @@ impl cosmic::Application for AppModel {
                     self.confirm_delete = false;
                 }
                 self.sync_draft();
+            }
+            Message::BrowseIcons(target) => {
+                let themes = icons::scan_icon_themes();
+                let current = match target {
+                    IconTarget::Main => self.form.as_ref().map(|form| form.fields.icon.clone()),
+                    IconTarget::Action(index) => self
+                        .form
+                        .as_ref()
+                        .and_then(|form| form.fields.actions_groups.get(index))
+                        .map(|action| action.icon.clone()),
+                }
+                .unwrap_or_default();
+                let theme_index = themes
+                    .iter()
+                    .position(|theme| theme.icons.contains_key(current.trim()))
+                    .unwrap_or(0);
+                self.icon_files = None;
+                self.icon_browser = Some(IconBrowser {
+                    target,
+                    themes,
+                    theme_index,
+                    query: String::new(),
+                });
+            }
+            Message::IconSearchChanged(value) => {
+                if let Some(browser) = &mut self.icon_browser {
+                    browser.query = value;
+                }
+            }
+            Message::IconThemeSelected(index) => {
+                if let Some(browser) = &mut self.icon_browser
+                    && browser.themes.get(index).is_some()
+                {
+                    browser.theme_index = index;
+                }
+            }
+            Message::PickIcon(name) => {
+                if let Some(browser) = self.icon_browser.take() {
+                    self.apply_icon(browser.target, name.0);
+                }
+            }
+            Message::CloseIconBrowser => {
+                self.icon_browser = None;
+            }
+            Message::ChooseIconFile(target) => {
+                let current = match target {
+                    IconTarget::Main => self.form.as_ref().map(|form| form.fields.icon.clone()),
+                    IconTarget::Action(index) => self
+                        .form
+                        .as_ref()
+                        .and_then(|form| form.fields.actions_groups.get(index))
+                        .map(|action| action.icon.clone()),
+                }
+                .unwrap_or_default();
+                let dir = icon_path(&current)
+                    .map(|path| icons::parent_or_home(&path))
+                    .unwrap_or_else(icons::default_dir);
+                self.icon_browser = None;
+                self.icon_files = Some(IconFiles { target, dir });
+            }
+            Message::IconFileDirChanged(value) => {
+                if let Some(files) = &mut self.icon_files {
+                    files.dir = PathBuf::from(value);
+                }
+            }
+            Message::OpenIconFolder(dir) => {
+                if let Some(files) = &mut self.icon_files {
+                    files.dir = dir;
+                }
+            }
+            Message::PickIconFile(path) => {
+                if let Some(files) = self.icon_files.take() {
+                    self.apply_icon(files.target, path.to_string_lossy().into_owned());
+                }
+            }
+            Message::CloseIconFiles => {
+                self.icon_files = None;
             }
             Message::Field(field, value) => {
                 if let Some(form) = &mut self.form {
@@ -1237,6 +1335,203 @@ impl AppModel {
         }
     }
 
+    fn apply_icon(&mut self, target: IconTarget, value: String) {
+        // Drop the cached handle so the new picture shows at once.
+        ICON_CACHE.lock().expect("icon cache lock").take();
+        if let Some(form) = &mut self.form {
+            match target {
+                IconTarget::Main => form.fields.icon = value,
+                IconTarget::Action(index) => {
+                    if let Some(action) = form.fields.actions_groups.get_mut(index) {
+                        action.icon = value;
+                    }
+                }
+            }
+            self.status = None;
+            self.confirm_delete = false;
+        }
+        self.sync_draft();
+    }
+
+    fn view_icon_browser<'a>(&self, browser: &'a IconBrowser) -> Element<'a, Message> {
+        let space = cosmic::theme::spacing();
+        let theme_names: Vec<String> = browser
+            .themes
+            .iter()
+            .map(|theme| theme.theme.clone())
+            .collect();
+        let theme_names: &'static [String] = theme_names.leak();
+        let query_owned = browser.query.clone();
+        let query: &'static str = query_owned.leak();
+        let _ = query;
+        let theme = browser.themes.get(browser.theme_index);
+        let query = browser.query.trim().to_lowercase();
+        let mut grid = widget::column::with_capacity(64)
+            .spacing(space.space_xs)
+            .width(Length::Fill);
+        if let Some(theme) = theme {
+            let mut row = widget::row::with_capacity(6)
+                .spacing(space.space_xs)
+                .align_y(Alignment::Center);
+            let mut count = 0usize;
+            for (name, path) in &theme.icons {
+                if !query.is_empty() && !name.to_lowercase().contains(&query) {
+                    continue;
+                }
+                count += 1;
+                let tile = widget::row::with_capacity(2)
+                    .push(app_icon(path.to_string_lossy().as_ref(), 32))
+                    .push(
+                        widget::text::caption(name.clone())
+                            .width(Length::Fixed(110.0))
+                            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                            .ellipsize(cosmic::iced::widget::text::Ellipsize::End(
+                                cosmic::iced::advanced::text::EllipsizeHeightLimit::Lines(1),
+                            )),
+                    )
+                    .spacing(space.space_xs)
+                    .align_y(Alignment::Center);
+                let button = widget::button::custom(tile)
+                    .on_press(Message::PickIcon(PickedIconName(name.clone())))
+                    .width(Length::Fixed(160.0))
+                    .height(Length::Fixed(40.0))
+                    .padding(4)
+                    .class(cosmic::theme::Button::Text);
+                row = row.push(widget::tooltip(
+                    button,
+                    widget::text::caption(name.clone()),
+                    widget::tooltip::Position::Top,
+                ));
+                if count % 4 == 0 {
+                    grid = grid.push(row);
+                    row = widget::row::with_capacity(6)
+                        .spacing(space.space_xs)
+                        .align_y(Alignment::Center);
+                }
+            }
+            if count % 4 != 0 {
+                grid = grid.push(row);
+            }
+            if count == 0 {
+                grid = grid.push(widget::text::body("No icons match the search."));
+            }
+        } else {
+            grid = grid.push(widget::text::body("No icon themes were found."));
+        }
+        let content = widget::column::with_capacity(5)
+            .push(widget::text::title2("Choose an icon"))
+            .push(
+                widget::row::with_capacity(3)
+                    .push(
+                        widget::text_input::search_input("Search icons", &browser.query)
+                            .on_input(Message::IconSearchChanged)
+                            .width(Length::Fill),
+                    )
+                    .push(
+                        widget::dropdown::dropdown(
+                            &theme_names[..],
+                            Some(browser.theme_index),
+                            Message::IconThemeSelected,
+                        )
+                        .width(Length::Fixed(190.0)),
+                    )
+                    .spacing(space.space_xs)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+            )
+            .push(widget::scrollable::vertical(grid).height(Length::Fill))
+            .push(
+                widget::row::with_capacity(2)
+                    .push(widget::space::horizontal())
+                    .push(widget::button::standard("Cancel").on_press(Message::CloseIconBrowser))
+                    .spacing(space.space_xs)
+                    .align_y(Alignment::Center),
+            )
+            .spacing(space.space_s)
+            .width(Length::Fill);
+        widget::container(
+            widget::container(content)
+                .class(cosmic::theme::Container::Card)
+                .padding(space.space_l)
+                .width(Length::Fixed(720.0))
+                .height(Length::Fixed(560.0)),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center)
+        .into()
+    }
+
+    fn view_icon_files(&self, files: &IconFiles) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing();
+        let images = icons::list_image_files(&files.dir);
+        let mut list = widget::column::with_capacity(images.len() + 2)
+            .spacing(space.space_xxs)
+            .width(Length::Fill);
+        if let Some(parent) = files.dir.parent() {
+            list = list.push(
+                widget::button::text("Up one folder")
+                    .on_press(Message::OpenIconFolder(parent.to_owned()))
+                    .width(Length::Fill),
+            );
+        }
+        for path in &images {
+            let label = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let row = widget::row::with_capacity(2)
+                .push(app_icon(path.to_string_lossy().as_ref(), 24))
+                .push(widget::text::body(label).width(Length::Fill))
+                .spacing(space.space_xs)
+                .align_y(Alignment::Center);
+            list = list.push(
+                widget::button::custom(row)
+                    .on_press(Message::PickIconFile(path.clone()))
+                    .width(Length::Fill),
+            );
+        }
+        if images.is_empty() {
+            list = list.push(widget::text::body("No image files in this folder."));
+        }
+        let content = widget::column::with_capacity(5)
+            .push(widget::text::title2("Choose an image file"))
+            .push(widget::text::caption(
+                "PNG, SVG, JPG, GIF, WebP, BMP, ICO, and TIFF files are shown.",
+            ))
+            .push(
+                widget::text_input::text_input(
+                    "Folder path",
+                    files.dir.to_string_lossy().into_owned(),
+                )
+                .on_input(Message::IconFileDirChanged)
+                .width(Length::Fill),
+            )
+            .push(widget::scrollable::vertical(list).height(Length::Fill))
+            .push(
+                widget::row::with_capacity(2)
+                    .push(widget::space::horizontal())
+                    .push(widget::button::standard("Cancel").on_press(Message::CloseIconFiles))
+                    .spacing(space.space_xs)
+                    .align_y(Alignment::Center),
+            )
+            .spacing(space.space_s)
+            .width(Length::Fill);
+        widget::container(
+            widget::container(content)
+                .class(cosmic::theme::Container::Card)
+                .padding(space.space_l)
+                .width(Length::Fixed(620.0))
+                .height(Length::Fixed(520.0)),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center)
+        .into()
+    }
+
     fn view_close_prompt(&self) -> Element<'_, Message> {
         let space = cosmic::theme::spacing();
         let count = self.unsaved_count();
@@ -1749,9 +2044,18 @@ impl AppModel {
             ))
             .add(field_column(
                 "Icon",
-                Some("An icon theme name or a path to an image file."),
-                widget::text_input::text_input("Icon name", &form.fields.icon)
-                    .on_input(|value| Message::Field(Field::Icon, value)),
+                Some("An icon theme name or a path to an image file. Use Browse to pick from icon themes, or Choose file for a PNG or other image file."),
+                widget::row::with_capacity(3)
+                    .push(
+                        widget::text_input::text_input("Icon name", &form.fields.icon)
+                            .on_input(|value| Message::Field(Field::Icon, value))
+                            .width(Length::Fill),
+                    )
+                    .push(widget::button::standard("Browse").on_press(Message::BrowseIcons(IconTarget::Main)))
+                    .push(widget::button::standard("Choose file").on_press(Message::ChooseIconFile(IconTarget::Main)))
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
             ))
             .add(field_column(
                 "Spec version",
@@ -1881,9 +2185,14 @@ impl AppModel {
                 ))
                 .add(field_column(
                     "Icon",
-                    Some("Optional icon name or path for this action. Leave empty to omit it."),
-                    widget::text_input::text_input("Optional", &action.icon)
-                        .on_input(move |value| Message::ActionField(index, ActionField::Icon, value)),
+                    Some("Optional icon name or path for this action. Leave empty to omit it. Use Browse or Choose file to pick one."),
+                    widget::row::with_capacity(3)
+                        .push(widget::text_input::text_input("Optional", &action.icon).on_input(move |value| Message::ActionField(index, ActionField::Icon, value)).width(Length::Fill))
+                        .push(widget::button::standard("Browse").on_press(Message::BrowseIcons(IconTarget::Action(index))))
+                        .push(widget::button::standard("Choose file").on_press(Message::ChooseIconFile(IconTarget::Action(index))))
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
                 ));
             column = column.push(section);
         }
@@ -2060,6 +2369,33 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
+/// Which icon field a picker writes to.
+#[derive(Clone, Copy, Debug)]
+pub enum IconTarget {
+    Main,
+    Action(usize),
+}
+
+/// A picked icon name from a theme.
+#[derive(Clone, Debug)]
+pub struct PickedIconName(String);
+
+/// State for the icon browser window.
+#[derive(Clone, Debug)]
+struct IconBrowser {
+    target: IconTarget,
+    themes: Vec<ThemeIcons>,
+    theme_index: usize,
+    query: String,
+}
+
+/// State for the image file chooser window.
+#[derive(Clone, Debug)]
+struct IconFiles {
+    target: IconTarget,
+    dir: PathBuf,
+}
+
 /// The kind of file behind an entry.
 #[derive(Clone, Copy)]
 enum SourceKind {
@@ -2145,7 +2481,7 @@ fn source_kind(
 fn field_column<'a>(
     label: &'a str,
     helper: Option<&'a str>,
-    input: widget::TextInput<'a, Message>,
+    input: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let space_xxs = cosmic::theme::spacing().space_xxs;
     let mut column = widget::column::with_capacity(3)
@@ -2158,7 +2494,7 @@ fn field_column<'a>(
     }
 
     column
-        .push(input)
+        .push(input.into())
         .spacing(space_xxs)
         .width(Length::Fill)
         .into()

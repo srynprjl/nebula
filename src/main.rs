@@ -1,5 +1,6 @@
 mod app;
 mod desktop;
+mod icons;
 
 fn main() -> cosmic::iced::Result {
     let settings = cosmic::app::Settings::default()

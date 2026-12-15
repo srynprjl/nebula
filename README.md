@@ -37,7 +37,7 @@ You can search entries, open one entry, change its fields, and save your changes
 - **System and local views** — See system files, local files, and local overrides clearly.
 - **Safe saving** — Local files are saved atomically. Read-only system files become local overrides.
 - **Preserved file content** — Comments, localized names, and unknown keys stay in the file.
-- **Icon support** — Theme icons and image paths work. PNG, JPEG, GIF, WebP, TIFF, BMP, ICO, and SVG files are supported.
+- **Icon support** — Theme icons and image paths work. PNG, JPEG, GIF, WebP, TIFF, BMP, ICO, and SVG files are supported. **Browse** opens an icon browser for theme icons. **Choose file** opens a file chooser for PNG and other image files.
 - **Native look** — The app uses libcosmic, so it follows your desktop theme and accent colors.
 - **Smooth rendering** — Icon handles are cached, so the grid does not reread icon files on every redraw.
 
@@ -48,7 +48,7 @@ You can change:
 - Name
 - Generic name
 - Comment
-- Icon
+- Icon (type a name, Browse theme icons, or Choose file)
 - Spec version
 - Categories
 - Keywords
