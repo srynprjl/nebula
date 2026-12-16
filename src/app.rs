@@ -565,6 +565,8 @@ pub struct AppModel {
     /// Current window size, and the size last written to settings.
     window_size: Size,
     saved_window_size: Size,
+    /// Time of the last resize event. The size is saved after it is quiet.
+    last_resize: Option<std::time::Instant>,
     /// Saved files that Undo can restore, newest last.
     undo_history: Vec<SaveHistory>,
     /// Saves that Undo moved here. Redo writes them back.
@@ -696,6 +698,7 @@ impl cosmic::Application for AppModel {
             sidebar_height: 0.0,
             window_size: saved_size,
             saved_window_size: saved_size,
+            last_resize: None,
             undo_history: Vec::new(),
             redo_history: Vec::new(),
         };
@@ -804,12 +807,13 @@ impl cosmic::Application for AppModel {
             _ => None,
         });
         // A timer runs only while a new window size is not saved yet.
-        // Each resize just updates the size. The next tick saves the
-        // last size, so a drag-resize writes the settings once.
-        if self.window_size != self.saved_window_size {
+        // Each resize updates the size and the time. A tick saves the
+        // size only when no resize came for half a second, so one drag
+        // writes the settings once.
+        if self.window_size != self.saved_window_size || self.last_resize.is_some() {
             Subscription::batch(vec![
                 events,
-                cosmic::iced::time::every(std::time::Duration::from_millis(500))
+                cosmic::iced::time::every(std::time::Duration::from_millis(250))
                     .map(|_| Message::WindowSizeTick),
             ])
         } else {
@@ -949,9 +953,19 @@ impl cosmic::Application for AppModel {
                     if size != self.window_size {
                         self.window_size = size;
                     }
+                    self.last_resize = Some(std::time::Instant::now());
                 }
             }
-            Message::WindowSizeTick => self.persist_window_size(),
+            Message::WindowSizeTick => {
+                let quiet_for = std::time::Duration::from_millis(500);
+                if self
+                    .last_resize
+                    .is_some_and(|at| at.elapsed() >= quiet_for)
+                {
+                    self.last_resize = None;
+                    self.persist_window_size();
+                }
+            }
             Message::CloseAbout => {
                 self.show_about = false;
                 self.text_fields_focused = 0;
@@ -1390,6 +1404,7 @@ impl AppModel {
 
     /// Write the current window size to the settings store when it changed.
     fn persist_window_size(&mut self) {
+        self.last_resize = None;
         if self.window_size == self.saved_window_size {
             return;
         }
