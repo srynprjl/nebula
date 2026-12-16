@@ -43,7 +43,7 @@ You can search entries, open one entry, change its fields, and save your changes
 - **Icon preview** — A preview under each Icon field shows the picture for the typed name or path, with a short message if it was not found. **Browse** and **Choose file** each show a large preview of the icon or file under the mouse, with its name and theme or folder path. The icon browser reads icon themes in the background and shows icons in pages, so it opens without a delay.
 - **Keyboard shortcuts** — Use Ctrl+S to save, Ctrl+Z to undo the last save, Ctrl+Y to redo it, Ctrl+R to refresh the list, and other shortcuts without a mouse.
 - **Native look** — The app uses libcosmic, so it follows your desktop theme and accent colors.
-- **Smooth rendering** — Icon handles are cached, so the grid does not reread icon files on every redraw.
+- **Fast startup** — The window opens at once, then reads application files on worker threads. The sidebar draws only the rows on screen, so a long list does not load every icon. Sorting and search compare text without building new strings on each redraw, and file text is read only for the entry you open.
 
 ## Edit fields
 

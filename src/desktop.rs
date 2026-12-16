@@ -193,7 +193,6 @@ pub struct DesktopEntry {
     pub file_name: String,
     pub path: PathBuf,
     pub fields: EntryFields,
-    pub raw: String,
 }
 
 impl DesktopEntry {
@@ -216,7 +215,7 @@ impl DesktopEntry {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ScanResult {
     pub entries: Vec<DesktopEntry>,
     pub warnings: Vec<String>,
@@ -259,6 +258,7 @@ pub fn user_dir() -> PathBuf {
 /// errors are returned as warnings so the UI can show them.
 pub fn scan(system_dir: &Path, user_dir: &Path) -> ScanResult {
     let mut result = ScanResult::default();
+    let mut jobs: Vec<(Source, String, PathBuf)> = Vec::new();
 
     for (source, dir) in [(Source::System, system_dir), (Source::Local, user_dir)] {
         let read_dir = match fs::read_dir(dir) {
@@ -277,31 +277,56 @@ pub fn scan(system_dir: &Path, user_dir: &Path) -> ScanResult {
             if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
                 continue;
             }
-
             let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            let file_name = file_name.to_owned();
+            jobs.push((source, file_name.to_owned(), path));
+        }
+    }
 
-            let raw = match fs::read_to_string(&path) {
-                Ok(raw) => raw,
-                Err(_) => continue,
-            };
-
-            let Some(fields) = parse_fields(&raw) else {
-                continue;
-            };
-            if fields.entry_type != "Application" {
-                continue;
+    if !jobs.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(jobs.len());
+        if workers <= 1 {
+            for (source, file_name, path) in jobs {
+                if let Some(entry) = read_entry(source, file_name, path) {
+                    result.entries.push(entry);
+                }
             }
-
-            result.entries.push(DesktopEntry {
-                source,
-                file_name,
-                path,
-                fields,
-                raw,
+        } else {
+            // Read and parse the files on a few threads. A cold disk cache
+            // makes many small file reads slow one by one.
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let collected = std::sync::Mutex::new(Vec::new());
+            let jobs = &jobs;
+            let next = &next;
+            let collected = &collected;
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let index =
+                                next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((source, file_name, path)) = jobs.get(index) else {
+                                break;
+                            };
+                            if let Some(entry) =
+                                read_entry(*source, file_name.clone(), path.clone())
+                            {
+                                local.push(entry);
+                            }
+                        }
+                        if !local.is_empty() {
+                            collected.lock().expect("scan lock").extend(local);
+                        }
+                    });
+                }
             });
+            result.entries = std::mem::take(&mut *collected.lock().expect("scan lock"));
         }
     }
 
@@ -309,13 +334,34 @@ pub fn scan(system_dir: &Path, user_dir: &Path) -> ScanResult {
     result
 }
 
+/// Read one desktop-entry file. Returns None when it cannot be read, has
+/// no `[Desktop Entry]` group, or is not an Application entry.
+fn read_entry(source: Source, file_name: String, path: PathBuf) -> Option<DesktopEntry> {
+    let raw = fs::read_to_string(&path).ok()?;
+    let fields = parse_fields(&raw)?;
+    if fields.entry_type != "Application" {
+        return None;
+    }
+    Some(DesktopEntry {
+        source,
+        file_name,
+        path,
+        fields,
+    })
+}
+
+/// Compare two strings by lowercase letters without building new strings.
+pub fn cmp_lower(left: &str, right: &str) -> std::cmp::Ordering {
+    left.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(right.chars().flat_map(char::to_lowercase))
+}
+
 fn sort_entries(entries: &mut [DesktopEntry]) {
-    entries.sort_by_cached_key(|entry| {
-        (
-            entry.display_name().to_lowercase(),
-            entry.file_name.clone(),
-            entry.source,
-        )
+    entries.sort_by(|left, right| {
+        cmp_lower(left.display_name(), right.display_name())
+            .then_with(|| left.file_name.cmp(&right.file_name))
+            .then_with(|| left.source.cmp(&right.source))
     });
 }
 
@@ -348,20 +394,25 @@ pub fn entries_for_source<'a>(
         }
     };
 
-    selected.sort_by_cached_key(|entry| {
-        (
-            entry.display_name().to_lowercase(),
-            entry.file_name.clone(),
-            entry.source,
-        )
+    selected.sort_by(|left, right| {
+        cmp_lower(left.display_name(), right.display_name())
+            .then_with(|| left.file_name.cmp(&right.file_name))
+            .then_with(|| left.source.cmp(&right.source))
     });
     selected
 }
 
 /// Case-insensitive search over names, IDs, and common desktop-entry values.
+#[cfg(test)]
 pub fn matches_query(entry: &DesktopEntry, query: &str) -> bool {
     let query = query.trim().to_lowercase();
-    if query.is_empty() {
+    matches_query_lower(entry, &query)
+}
+
+/// Search with a query that is already trimmed and lowercase.
+/// ASCII text is compared without building new strings.
+pub fn matches_query_lower(entry: &DesktopEntry, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
         return true;
     }
 
@@ -379,7 +430,21 @@ pub fn matches_query(entry: &DesktopEntry, query: &str) -> bool {
         entry.file_name.as_str(),
     ]
     .into_iter()
-    .any(|value| value.to_lowercase().contains(&query))
+    .any(|value| contains_ignore_case(value, query_lower))
+}
+
+fn contains_ignore_case(haystack: &str, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && query_lower.is_ascii() {
+        let needle = query_lower.as_bytes();
+        return haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle));
+    }
+    haystack.to_lowercase().contains(query_lower)
 }
 
 /// Parse the `[Desktop Entry]` group. Returns `None` when the group is absent.
@@ -944,7 +1009,6 @@ mod tests {
                 name: "Editor".into(),
                 ..EntryFields::default()
             },
-            raw: String::new(),
         };
         let mut local = system.clone();
         local.source = Source::Local;

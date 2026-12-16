@@ -148,38 +148,26 @@ impl SortMode {
     }
 
     fn compare(self, left: &DesktopEntry, right: &DesktopEntry) -> Ordering {
-        let name = |entry: &DesktopEntry| entry.display_name().to_lowercase();
         match self {
-            Self::NameAsc => name(left).cmp(&name(right)),
-            Self::NameDesc => name(right).cmp(&name(left)),
-            Self::FileNameAsc => left
-                .file_name
-                .to_lowercase()
-                .cmp(&right.file_name.to_lowercase()),
-            Self::FileNameDesc => right
-                .file_name
-                .to_lowercase()
-                .cmp(&left.file_name.to_lowercase()),
-            Self::Categories => left
-                .fields
-                .categories
-                .trim_start_matches(';')
-                .to_lowercase()
-                .cmp(
-                    &right
-                        .fields
-                        .categories
-                        .trim_start_matches(';')
-                        .to_lowercase(),
-                )
-                .then_with(|| name(left).cmp(&name(right))),
-            Self::Source => left
-                .source
-                .cmp(&right.source)
-                .then_with(|| name(left).cmp(&name(right))),
+            Self::NameAsc => desktop::cmp_lower(left.display_name(), right.display_name()),
+            Self::NameDesc => desktop::cmp_lower(right.display_name(), left.display_name()),
+            Self::FileNameAsc => desktop::cmp_lower(&left.file_name, &right.file_name),
+            Self::FileNameDesc => desktop::cmp_lower(&right.file_name, &left.file_name),
+            Self::Categories => {
+                let left_cats = left.fields.categories.trim_start_matches(';');
+                let right_cats = right.fields.categories.trim_start_matches(';');
+                desktop::cmp_lower(left_cats, right_cats).then_with(|| {
+                    desktop::cmp_lower(left.display_name(), right.display_name())
+                })
+            }
+            Self::Source => left.source.cmp(&right.source).then_with(|| {
+                desktop::cmp_lower(left.display_name(), right.display_name())
+            }),
             Self::HiddenFirst => (!left.fields.visible())
                 .cmp(&(!right.fields.visible()))
-                .then_with(|| name(left).cmp(&name(right))),
+                .then_with(|| {
+                    desktop::cmp_lower(left.display_name(), right.display_name())
+                }),
         }
     }
 }
@@ -191,6 +179,9 @@ pub enum Message {
     SortBy(usize),
     GroupHiddenApps(bool),
     Refresh,
+    EntriesLoaded(desktop::ScanResult),
+    /// The sidebar list scrolled: top offset and visible height in pixels.
+    SidebarScrolled(f32, f32),
     FocusSearch,
     Select(EntryKey),
     Field(Field, String),
@@ -329,12 +320,15 @@ struct Form {
 
 impl Form {
     fn from_entry(entry: &DesktopEntry) -> Self {
+        // Read the file text only for the open entry. Keeping every file
+        // text in memory at startup is not needed.
+        let raw = fs::read_to_string(&entry.path).unwrap_or_default();
         Self {
             key: entry.key(),
             path: entry.path.clone(),
             fields: entry.fields.clone(),
             original: entry.fields.clone(),
-            raw: entry.raw.clone(),
+            raw,
             is_new: false,
         }
     }
@@ -412,6 +406,11 @@ pub struct AppModel {
     icon_files: Option<IconFiles>,
     /// Icon themes read once, so later opens of the browser are quick.
     icon_themes: Option<Vec<ThemeIcons>>,
+    /// True while the application files are read on a worker thread.
+    loading_entries: bool,
+    /// Sidebar scroll offset and visible height, for the visible tile rows.
+    sidebar_offset: f32,
+    sidebar_height: f32,
     /// Last backup made by a save. File to restore, and the entry it came from.
     last_backup: Option<(PathBuf, EntryKey)>,
     /// File content before the last undo. Redo writes it back.
@@ -470,12 +469,6 @@ impl cosmic::Application for AppModel {
 
         let system_dir = desktop::system_dir();
         let user_dir = desktop::user_dir();
-        let scan = desktop::scan(&system_dir, &user_dir);
-        let status = if scan.warnings.is_empty() {
-            None
-        } else {
-            Some(Status::error(scan.warnings.join(" ")))
-        };
 
         let config = load_config();
         let group_hidden_apps = config
@@ -500,7 +493,7 @@ impl cosmic::Application for AppModel {
             nav,
             key_binds: build_key_binds(),
             about,
-            entries: scan.entries,
+            entries: Vec::new(),
             system_dir,
             user_dir,
             selected: None,
@@ -513,17 +506,28 @@ impl cosmic::Application for AppModel {
             confirm_close: false,
             close_after_save: false,
             allow_exit: false,
-            status,
+            status: None,
             confirm_delete: false,
             icon_browser: None,
             icon_files: None,
             icon_themes: None,
+            loading_entries: true,
+            sidebar_offset: 0.0,
+            sidebar_height: 0.0,
             last_backup: None,
             last_redo: None,
         };
         app.set_header_title(WINDOW_TITLE.to_owned());
+        let scan_system = app.system_dir.clone();
+        let scan_user = app.user_dir.clone();
         let command = app.update_title();
-        (app, command)
+        // Read the application files on a worker thread, so the window
+        // shows at once and the first frame draws without waiting.
+        let load = cosmic::Task::perform(
+            run_blocking(move || desktop::scan(&scan_system, &scan_user)),
+            |scan| cosmic::Action::App(Message::EntriesLoaded(scan)),
+        );
+        (app, cosmic::Task::batch(vec![command, load]))
     }
 
     fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
@@ -679,6 +683,17 @@ impl cosmic::Application for AppModel {
                 }
             }
             Message::Refresh => self.refresh(true),
+            Message::EntriesLoaded(scan) => {
+                self.entries = scan.entries;
+                self.loading_entries = false;
+                if !scan.warnings.is_empty() {
+                    self.status = Some(Status::error(scan.warnings.join(" ")));
+                }
+            }
+            Message::SidebarScrolled(offset_y, height) => {
+                self.sidebar_offset = offset_y;
+                self.sidebar_height = height;
+            }
             Message::FocusSearch => {
                 return widget::text_input::focus(widget::Id::new(SEARCH_INPUT_ID))
                     .map(cosmic::Action::App);
@@ -762,17 +777,9 @@ impl cosmic::Application for AppModel {
                     // Scan the icon folders on a worker thread, so the
                     // window shows the picker at once and stays responsive.
                     self.icon_browser = Some(browser);
-                    return cosmic::Task::perform(
-                        async {
-                            let (sender, receiver) =
-                                cosmic::iced::futures::channel::oneshot::channel();
-                            std::thread::spawn(move || {
-                                let _ = sender.send(icons::scan_icon_themes());
-                            });
-                            receiver.await.unwrap_or_default()
-                        },
-                        |themes| cosmic::Action::App(Message::IconThemesLoaded(themes)),
-                    );
+                    return cosmic::Task::perform(run_blocking(icons::scan_icon_themes), |themes| {
+                        cosmic::Action::App(Message::IconThemesLoaded(themes))
+                    });
                 }
             }
             Message::IconThemesLoaded(themes) => {
@@ -1049,12 +1056,19 @@ impl AppModel {
         self.drafts.values().filter(|form| form.dirty()).count()
     }
 
-    fn draft_dirty(&self, key: EntryKey) -> bool {
+    /// Check the draft state of an entry without building a key.
+    fn draft_dirty_entry(&self, entry: &DesktopEntry) -> bool {
+        let matches = |key: &EntryKey| {
+            key.source == entry.source && key.file_name == entry.file_name
+        };
         let open = self
             .form
             .as_ref()
-            .filter(|form| form.key == key && form.dirty());
-        open.is_some() || self.drafts.get(&key).is_some_and(|form| form.dirty())
+            .is_some_and(|form| matches(&form.key) && form.dirty());
+        open || self
+            .drafts
+            .iter()
+            .any(|(key, draft)| matches(key) && draft.dirty())
     }
 
     /// Store the now-open form in the drafts when it changed.
@@ -1104,6 +1118,7 @@ impl AppModel {
     fn reload_entries(&mut self) {
         let scan = desktop::scan(&self.system_dir, &self.user_dir);
         self.entries = scan.entries;
+        self.loading_entries = false;
         if !scan.warnings.is_empty() {
             self.status = Some(Status::error(scan.warnings.join(" ")));
         }
@@ -1958,9 +1973,10 @@ impl AppModel {
         let space = cosmic::theme::spacing();
         let all_for_page = desktop::entries_for_source(&self.entries, page.source());
         let total = all_for_page.len();
+        let query_lower = self.query.trim().to_lowercase();
         let mut entries = all_for_page
             .into_iter()
-            .filter(|entry| desktop::matches_query(entry, &self.query))
+            .filter(|entry| desktop::matches_query_lower(entry, &query_lower))
             .collect::<Vec<_>>();
         self.order_entries(&mut entries);
 
@@ -2000,7 +2016,9 @@ impl AppModel {
             )
             .align_y(Alignment::Center)
             .width(Length::Fill);
-        let count_text = if self.query.trim().is_empty() {
+        let count_text = if self.loading_entries {
+            "Reading applications…".to_owned()
+        } else if self.query.trim().is_empty() {
             format!("{total} {}", if total == 1 { "entry" } else { "entries" })
         } else {
             format!("{} of {total} entries", entries.len())
@@ -2045,18 +2063,45 @@ impl AppModel {
         // same size. Long names wrap to at most two lines and then cut
         // off with an ellipsis. Each row pads itself to GRID_COLUMNS
         // cells so a partial last row keeps the same column positions.
-        let mut grid = widget::column::with_capacity(entries.len() / GRID_COLUMNS + 1)
+        // Only the visible rows are built. Spacers keep the full scroll
+        // height, so a long list does not make hundreds of tiles or load
+        // hundreds of icons at once.
+        let row_height = TILE_HEIGHT + 16.0;
+        let gap = space.space_xs as f32;
+        let pitch = row_height + gap;
+        let total_rows = entries.len().div_ceil(GRID_COLUMNS);
+        let view_height = if self.sidebar_height > 0.0 {
+            self.sidebar_height
+        } else {
+            900.0
+        };
+        let offset = self.sidebar_offset.max(0.0);
+        let first_row = ((offset / pitch).floor() as usize)
+            .saturating_sub(1)
+            .min(total_rows);
+        let last_row = ((((offset + view_height) / pitch).ceil() as usize) + 2).min(total_rows);
+        let mut grid = widget::column::with_capacity(last_row - first_row + 2)
             .spacing(space.space_xs)
             .width(Length::Fill);
+        if first_row > 0 {
+            grid = grid.push(
+                widget::space::vertical()
+                    .height(Length::Fixed((first_row as f32 * pitch - gap).max(0.0))),
+            );
+        }
 
-        for chunk in entries.chunks(GRID_COLUMNS) {
+        for row_index in first_row..last_row {
+            let start = row_index * GRID_COLUMNS;
+            let end = (start + GRID_COLUMNS).min(entries.len());
+            let chunk = &entries[start..end];
             let mut row = widget::row::with_capacity(GRID_COLUMNS)
                 .spacing(space.space_xs)
                 .width(Length::Fill);
 
             for entry in chunk {
-                let key = entry.key();
-                let selected = self.selected.as_ref() == Some(&key);
+                let selected = self.selected.as_ref().is_some_and(|key| {
+                    key.source == entry.source && key.file_name == entry.file_name
+                });
                 let kind = source_kind(entry, &system_ids, &local_ids);
 
                 // Small badges under the icon. The word stays away, but
@@ -2075,14 +2120,17 @@ impl AppModel {
                         .unwrap_or_else(|| entry.fields.visible())
                 } else {
                     self.drafts
-                        .get(&key)
-                        .map(|draft| draft.fields.visible())
+                        .iter()
+                        .find(|(key, _)| {
+                            key.source == entry.source && key.file_name == entry.file_name
+                        })
+                        .map(|(_, draft)| draft.fields.visible())
                         .unwrap_or_else(|| entry.fields.visible())
                 };
                 if !visible {
                     badges = badges.push(badge_icon("view-hidden-symbolic", "Hidden app"));
                 }
-                if self.draft_dirty(key.clone()) {
+                if self.draft_dirty_entry(entry) {
                     badges = badges.push(badge_icon("emblem-ok-symbolic", "Unsaved changes"));
                 }
 
@@ -2106,7 +2154,7 @@ impl AppModel {
                     .width(Length::Fill)
                     .height(Length::Fixed(TILE_HEIGHT));
                 let tile = widget::button::custom(cell)
-                    .on_press(Message::Select(key.clone()))
+                    .on_press(Message::Select(entry.key()))
                     .selected(selected)
                     .padding(space.space_xs)
                     .width(Length::Fixed(TILE_WIDTH))
@@ -2125,7 +2173,28 @@ impl AppModel {
             grid = grid.push(row);
         }
 
-        let list_area: Element<'_, Message> = if entries.is_empty() {
+        if last_row < total_rows {
+            let bottom = (total_rows - last_row) as f32 * pitch - gap;
+            grid = grid.push(
+                widget::space::vertical()
+                    .height(Length::Fixed(bottom.max(0.0))),
+            );
+        }
+
+        let list_area: Element<'_, Message> = if self.loading_entries {
+            widget::container(
+                widget::column::with_capacity(2)
+                    .push(widget::text::title3("Reading applications…"))
+                    .push(widget::text::caption("This can take a moment."))
+                    .spacing(space.space_xs)
+                    .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .into()
+        } else if entries.is_empty() {
             let (title, detail) = if self.query.trim().is_empty() {
                 (
                     "No applications found",
@@ -2154,6 +2223,12 @@ impl AppModel {
         } else {
             widget::scrollable::vertical(grid)
                 .height(Length::Fill)
+                .on_scroll(|viewport| {
+                    Message::SidebarScrolled(
+                        viewport.absolute_offset().y,
+                        viewport.bounds().height,
+                    )
+                })
                 .into()
         };
         let unsaved = self.unsaved_count();
@@ -3046,6 +3121,18 @@ fn field_column<'a>(
         .into()
 }
 
+/// Run blocking work on a worker thread and wait for it without blocking
+/// the app event loop.
+async fn run_blocking<T: Send + Default + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (sender, receiver) = cosmic::iced::futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver.await.unwrap_or_default()
+}
+
 /// Build a character key bind with the given modifiers.
 fn char_bind(modifiers: &[menu::key_bind::Modifier], key: &str) -> menu::KeyBind {
     menu::KeyBind {
@@ -3436,7 +3523,6 @@ mod hidden_group_tests {
             file_name: file_name.to_owned(),
             path: PathBuf::from(file_name),
             fields,
-            raw: String::new(),
         }
     }
 }
