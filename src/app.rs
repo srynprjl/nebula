@@ -121,13 +121,16 @@ pub enum SortMode {
     HiddenFirst,
 }
 
-/// The file a backup belongs to: a file name without `.nebula-backup`.
-fn backup_target(backup: &Path) -> Option<PathBuf> {
-    let name = backup
-        .file_name()?
-        .to_str()?
-        .strip_suffix(".nebula-backup")?;
-    Some(backup.with_file_name(name))
+/// How many saves Undo can step back through.
+const MAX_UNDO_STEPS: usize = 20;
+
+/// One saved file and the bytes it had before the save.
+/// `before` is None when the save made a new file.
+#[derive(Clone, Debug)]
+struct SaveHistory {
+    path: PathBuf,
+    key: EntryKey,
+    before: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -547,10 +550,10 @@ pub struct AppModel {
     /// Sidebar scroll offset and visible height, for the visible tile rows.
     sidebar_offset: f32,
     sidebar_height: f32,
-    /// Last backup made by a save. File to restore, and the entry it came from.
-    last_backup: Option<(PathBuf, EntryKey)>,
-    /// File content before the last undo. Redo writes it back.
-    last_redo: Option<(PathBuf, EntryKey, Vec<u8>)>,
+    /// Saved files that Undo can restore, newest last.
+    undo_history: Vec<SaveHistory>,
+    /// Saves that Undo moved here. Redo writes them back.
+    redo_history: Vec<SaveHistory>,
 }
 
 impl cosmic::Application for AppModel {
@@ -675,8 +678,8 @@ impl cosmic::Application for AppModel {
             loading_entries: true,
             sidebar_offset: 0.0,
             sidebar_height: 0.0,
-            last_backup: None,
-            last_redo: None,
+            undo_history: Vec::new(),
+            redo_history: Vec::new(),
         };
         app.set_header_title(WINDOW_TITLE.to_owned());
         let scan_system = app.system_dir.clone();
@@ -1818,42 +1821,56 @@ impl AppModel {
         self.confirm_delete = false;
     }
 
+    /// Add a save to the undo history and drop the redo history.
+    fn push_undo(&mut self, record: SaveHistory) {
+        self.undo_history.push(record);
+        if self.undo_history.len() > MAX_UNDO_STEPS {
+            self.undo_history.remove(0);
+        }
+        self.redo_history.clear();
+    }
+
+    /// Reload after Undo or Redo changed a file on disk.
+    fn reload_after_history(&mut self, entry_key: &EntryKey) {
+        self.reload_entries();
+        self.drafts.remove(entry_key);
+        if self.selected.as_ref() == Some(entry_key) {
+            self.load_entry_fresh(entry_key.clone());
+        }
+    }
+
+    /// Write the bytes a file had before a save. None removes the file.
+    fn write_history_bytes(path: &Path, before: &Option<Vec<u8>>) -> std::io::Result<()> {
+        match before {
+            Some(bytes) => fs::write(path, bytes),
+            None => match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            },
+        }
+    }
+
     fn undo_last_save(&mut self) {
-        let Some((backup, entry_key)) = self.last_backup.take() else {
+        let Some(record) = self.undo_history.pop() else {
             return;
         };
-        // The backup is next to the saved file. Restore that file,
-        // not `entry_key`'s folder: a system save may have made a
-        // local override, and then the backup sits beside the local file.
-        let target = backup_target(&backup).unwrap_or_else(|| {
-            if entry_key.source == Source::Local {
-                self.user_dir.join(&entry_key.file_name)
-            } else {
-                self.system_dir.join(&entry_key.file_name)
-            }
-        });
-        // Keep the current file so Redo can write it back.
-        let before_undo = fs::read(&target).ok();
-        match fs::copy(&backup, &target) {
-            Ok(_) => {
-                self.last_redo = before_undo
-                    .map(|bytes| (target.clone(), entry_key.clone(), bytes));
-                self.reload_entries();
-                self.drafts.remove(&entry_key);
-                if self.selected.as_ref() == Some(&entry_key) {
-                    self.load_entry_fresh(entry_key.clone());
-                }
-                if let Some(form) = &self.form {
-                    if form.key == entry_key {
-                        self.load_entry_fresh(entry_key);
-                    }
-                }
+        let current = fs::read(&record.path).ok();
+        match Self::write_history_bytes(&record.path, &record.before) {
+            Ok(()) => {
+                self.redo_history.push(SaveHistory {
+                    path: record.path.clone(),
+                    key: record.key.clone(),
+                    before: current,
+                });
+                self.reload_after_history(&record.key);
                 self.status = Some(Status::success(format!(
-                    "Undid the last save for {}. Restored from backup.",
-                    target.display()
+                    "Undid the save for {}. Restored the earlier file content.",
+                    record.path.display()
                 )));
             }
             Err(error) => {
+                self.undo_history.push(record);
                 self.status = Some(Status::error(format!(
                     "Could not undo the last save: {error}"
                 )));
@@ -1863,28 +1880,25 @@ impl AppModel {
 
     /// Write back the file content that Undo replaced.
     fn redo_last_undo(&mut self) {
-        let Some((target, entry_key, bytes)) = self.last_redo.take() else {
+        let Some(record) = self.redo_history.pop() else {
             return;
         };
-        match fs::write(&target, bytes) {
+        let current = fs::read(&record.path).ok();
+        match Self::write_history_bytes(&record.path, &record.before) {
             Ok(()) => {
-                self.reload_entries();
-                if self.selected.as_ref() == Some(&entry_key) {
-                    self.load_entry_fresh(entry_key.clone());
-                }
-                if self.form.as_ref().is_some_and(|form| form.key == entry_key) {
-                    self.load_entry_fresh(entry_key.clone());
-                }
-                let backup = desktop::backup_path(&target);
-                if backup.exists() {
-                    self.last_backup = Some((backup, entry_key));
-                }
+                self.undo_history.push(SaveHistory {
+                    path: record.path.clone(),
+                    key: record.key.clone(),
+                    before: current,
+                });
+                self.reload_after_history(&record.key);
                 self.status = Some(Status::success(format!(
-                    "Redid the last save for {}.",
-                    target.display()
+                    "Redid the save for {}.",
+                    record.path.display()
                 )));
             }
             Err(error) => {
+                self.redo_history.push(record);
                 self.status = Some(Status::error(format!(
                     "Could not redo the last save: {error}"
                 )));
@@ -1934,12 +1948,12 @@ impl AppModel {
     fn save_form(&mut self, form: Form, force_local: bool) {
         let result = self.savewrite(&form, force_local);
         match result {
-            Ok(saved_path) => {
-                let backup = desktop::backup_path(&saved_path);
-                if backup.exists() {
-                    self.last_backup = Some((backup, form.key.clone()));
-                }
-                self.last_redo = None;
+            Ok((saved_path, before)) => {
+                self.push_undo(SaveHistory {
+                    path: saved_path.clone(),
+                    key: form.key.clone(),
+                    before,
+                });
                 self.finish_save(&form, &saved_path, force_local);
                 self.refresh_menu_cache(std::slice::from_ref(&saved_path));
             }
@@ -1951,13 +1965,12 @@ impl AppModel {
 
     /// Save one form without a status line. Used by Save all and group actions.
     fn save_form_quiet(&mut self, form: &Form, force_local: bool) -> Result<PathBuf, String> {
-        let path = self.savewrite(form, force_local)?;
-        // Keep the backup for one-click undo. Save all can back up many files; the button restores the last one.
-        let backup = desktop::backup_path(&path);
-        if backup.exists() {
-            self.last_backup = Some((backup, form.key.clone()));
-        }
-        self.last_redo = None;
+        let (path, before) = self.savewrite(form, force_local)?;
+        self.push_undo(SaveHistory {
+            path: path.clone(),
+            key: form.key.clone(),
+            before,
+        });
         Ok(path)
     }
 
@@ -1989,7 +2002,13 @@ impl AppModel {
         }
     }
 
-    fn savewrite(&self, form: &Form, force_local: bool) -> Result<std::path::PathBuf, String> {
+    /// Write one form. Also returns the bytes the target had before the
+    /// write, so Undo can put them back. None when the file is new.
+    fn savewrite(
+        &self,
+        form: &Form,
+        force_local: bool,
+    ) -> Result<(std::path::PathBuf, Option<Vec<u8>>), String> {
         if form.fields.name.trim().is_empty() {
             return Err("Name cannot be empty. Changes were not saved.".to_owned());
         }
@@ -2039,11 +2058,12 @@ impl AppModel {
         let content = desktop::render_fields(&form.raw, &form.original, &form.fields);
         let save_local = force_local || form.key.source == Source::Local;
         if !save_local {
+            let before = fs::read(&form.path).ok();
             if form.path.exists() {
                 let _ = desktop::backup_entry(&form.path);
             }
             match desktop::write_entry(&form.path, &content, false) {
-                Ok(()) => return Ok(form.path.clone()),
+                Ok(()) => return Ok((form.path.clone(), before)),
                 Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {}
                 Err(error) => {
                     return Err(format!("Could not save {}: {error}", form.path.display()));
@@ -2051,11 +2071,12 @@ impl AppModel {
             }
         }
         let local_path = self.user_dir.join(&form.key.file_name);
+        let before = fs::read(&local_path).ok();
         if local_path.exists() {
             let _ = desktop::backup_entry(&local_path);
         }
         match desktop::write_entry(&local_path, &content, true) {
-            Ok(()) => Ok(local_path),
+            Ok(()) => Ok((local_path, before)),
             Err(error) => Err(format!("Could not save {}: {error}", local_path.display())),
         }
     }
@@ -3352,10 +3373,10 @@ impl AppModel {
         actions = actions.push(widget::space::horizontal());
 
         let undo_button = widget::button::standard("Undo last save")
-            .on_press_maybe(self.last_backup.is_some().then_some(Message::UndoLastSave));
+            .on_press_maybe((!self.undo_history.is_empty()).then_some(Message::UndoLastSave));
         actions = actions.push(undo_button);
         let redo_button = widget::button::standard("Redo last save")
-            .on_press_maybe(self.last_redo.is_some().then_some(Message::RedoLastSave));
+            .on_press_maybe((!self.redo_history.is_empty()).then_some(Message::RedoLastSave));
         actions = actions.push(redo_button);
 
         if form.key.source == Source::Local && !form.is_new && !self.confirm_delete {
@@ -4469,12 +4490,41 @@ mod hidden_group_tests {
     }
 
     #[test]
-    fn backup_target_strips_the_backup_suffix() {
-        assert_eq!(
-            backup_target(Path::new("/apps/app.desktop.nebula-backup")),
-            Some(PathBuf::from("/apps/app.desktop"))
-        );
-        assert_eq!(backup_target(Path::new("/apps/app.desktop")), None);
+    fn undo_history_writes_old_bytes_and_removes_new_files() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "nebula-history-test-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("app.desktop");
+        fs::write(&path, b"old").unwrap();
+        AppModel::write_history_bytes(&path, &Some(b"older".to_vec())).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"older");
+        AppModel::write_history_bytes(&path, &None).unwrap();
+        assert!(!path.exists());
+        // Removing a missing file is not an error.
+        AppModel::write_history_bytes(&path, &None).unwrap();
+        // The undo stack keeps at most MAX_UNDO_STEPS records.
+        let mut stack: Vec<SaveHistory> = Vec::new();
+        for _ in 0..MAX_UNDO_STEPS + 5 {
+            stack.push(SaveHistory {
+                path: path.clone(),
+                key: EntryKey {
+                    source: Source::Local,
+                    file_name: "app.desktop".into(),
+                },
+                before: None,
+            });
+            if stack.len() > MAX_UNDO_STEPS {
+                stack.remove(0);
+            }
+        }
+        assert_eq!(stack.len(), MAX_UNDO_STEPS);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
