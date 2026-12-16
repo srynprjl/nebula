@@ -952,8 +952,8 @@ impl cosmic::Application for AppModel {
                     let size = settled_window_size(size);
                     if size != self.window_size {
                         self.window_size = size;
+                        self.last_resize = Some(std::time::Instant::now());
                     }
-                    self.last_resize = Some(std::time::Instant::now());
                 }
             }
             Message::WindowSizeTick => {
