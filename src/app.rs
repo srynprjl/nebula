@@ -182,6 +182,8 @@ pub enum Message {
     HideHiddenApps(bool),
     ShowAbout,
     CloseAbout,
+    TextFieldFocused,
+    TextFieldBlurred,
     Refresh,
     EntriesLoaded(desktop::ScanResult),
     /// The sidebar list scrolled: top offset and visible height in pixels.
@@ -400,6 +402,8 @@ pub struct AppModel {
     hide_hidden_apps: bool,
     /// True while the About screen is shown from the top bar.
     show_about: bool,
+    /// Number of focused text fields. Global shortcuts are off while > 0.
+    text_fields_focused: usize,
     /// The list page the user came from before opening Settings.
     settings_from: Option<Page>,
     /// Settings store for the saved choices. None if it cannot be opened.
@@ -521,6 +525,7 @@ impl cosmic::Application for AppModel {
             group_hidden_apps,
             hide_hidden_apps,
             show_about: false,
+            text_fields_focused: 0,
             settings_from: None,
             config,
             sort_mode,
@@ -704,10 +709,18 @@ impl cosmic::Application for AppModel {
     }
 
     fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
-        if self.shortcut_blocked() && is_editor_shortcut(&message) {
+        if is_editor_shortcut(&message)
+            && (self.shortcut_blocked() || self.text_fields_focused > 0)
+        {
             return Task::none();
         }
         match message {
+            Message::TextFieldFocused => {
+                self.text_fields_focused = self.text_fields_focused.saturating_add(1);
+            }
+            Message::TextFieldBlurred => {
+                self.text_fields_focused = self.text_fields_focused.saturating_sub(1);
+            }
             Message::Search(query) => {
                 self.query = query;
             }
@@ -737,9 +750,11 @@ impl cosmic::Application for AppModel {
             }
             Message::ShowAbout => {
                 self.show_about = true;
+                self.text_fields_focused = 0;
             }
             Message::CloseAbout => {
                 self.show_about = false;
+                self.text_fields_focused = 0;
             }
             Message::Refresh => self.refresh(true),
             Message::EntriesLoaded(scan) => {
@@ -754,6 +769,9 @@ impl cosmic::Application for AppModel {
                 self.sidebar_height = height;
             }
             Message::FocusSearch => {
+                if self.active_page() != Page::Settings && !self.show_about {
+                    self.text_fields_focused = 1;
+                }
                 return widget::text_input::focus(widget::Id::new(SEARCH_INPUT_ID))
                     .map(cosmic::Action::App);
             }
@@ -808,6 +826,7 @@ impl cosmic::Application for AppModel {
                 self.sync_draft();
             }
             Message::BrowseIcons(target) => {
+                self.text_fields_focused = 0;
                 let current = match target {
                     IconTarget::Main => self.form.as_ref().map(|form| form.fields.icon.clone()),
                     IconTarget::Action(index) => self
@@ -887,8 +906,10 @@ impl cosmic::Application for AppModel {
             }
             Message::CloseIconBrowser => {
                 self.icon_browser = None;
+                self.text_fields_focused = 0;
             }
             Message::ChooseIconFile(target) => {
+                self.text_fields_focused = 0;
                 let current = match target {
                     IconTarget::Main => self.form.as_ref().map(|form| form.fields.icon.clone()),
                     IconTarget::Action(index) => self
@@ -926,6 +947,7 @@ impl cosmic::Application for AppModel {
             }
             Message::CloseIconFiles => {
                 self.icon_files = None;
+                self.text_fields_focused = 0;
             }
             Message::Field(field, value) => {
                 if let Some(form) = &mut self.form {
@@ -1020,6 +1042,7 @@ impl cosmic::Application for AppModel {
                 self.close_after_save = false;
             }
             Message::Escape => {
+                self.text_fields_focused = 0;
                 if self.icon_browser.take().is_some() || self.icon_files.take().is_some() {
                     // A picker was open and is now closed.
                 } else if self.confirm_delete {
@@ -1102,6 +1125,7 @@ impl AppModel {
     }
 
     fn on_page_changed(&mut self) {
+        self.text_fields_focused = 0;
         self.stash_form();
         self.selected = None;
         self.form = None;
@@ -1186,6 +1210,7 @@ impl AppModel {
     }
 
     fn load_entry(&mut self, key: EntryKey) -> bool {
+        self.text_fields_focused = 0;
         if let Some(draft) = self.drafts.get(&key).cloned() {
             if draft.is_new || self.entries.iter().any(|entry| entry.key() == key) {
                 self.form = Some(draft);
@@ -1208,6 +1233,7 @@ impl AppModel {
     }
 
     fn load_entry_fresh(&mut self, key: EntryKey) -> bool {
+        self.text_fields_focused = 0;
         let Some(entry) = self
             .entries
             .iter()
@@ -1347,6 +1373,7 @@ impl AppModel {
     /// Start a new local entry. The file is not on disk yet.
     /// Stash the open edit first, so it is not lost.
     fn new_app(&mut self) {
+        self.text_fields_focused = 0;
         self.stash_form();
         if self.active_page() == Page::System {
             if let Some(id) = self.nav_id_for(Page::Local) {
@@ -1368,6 +1395,7 @@ impl AppModel {
     }
 
     fn duplicate_app(&mut self) {
+        self.text_fields_focused = 0;
         let Some(source_form) = self.form.clone() else {
             return;
         };
@@ -1823,7 +1851,7 @@ impl AppModel {
                 widget::row::with_capacity(3)
                     .push(
                         widget::text_input::search_input("Search icons", &browser.query)
-                            .on_input(Message::IconSearchChanged)
+                            .on_input(Message::IconSearchChanged).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred)
                             .width(Length::Fill),
                     )
                     .push(
@@ -1919,7 +1947,7 @@ impl AppModel {
                     "Folder path",
                     files.dir.to_string_lossy().into_owned(),
                 )
-                .on_input(Message::IconFileDirChanged)
+                .on_input(Message::IconFileDirChanged).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred)
                 .width(Length::Fill),
             )
             .push(preview)
@@ -2116,7 +2144,7 @@ impl AppModel {
 
         let search = widget::text_input::search_input("Search applications", &self.query)
             .id(widget::Id::new(SEARCH_INPUT_ID))
-            .on_input(Message::Search)
+            .on_input(Message::Search).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred)
             .on_clear(Message::ClearSearch);
 
         let sort_row = widget::row::with_capacity(3)
@@ -2545,19 +2573,19 @@ impl AppModel {
                 "Name",
                 Some("Required. This name is shown in the application menu."),
                 widget::text_input::text_input("Application name", &form.fields.name)
-                    .on_input(|value| Message::Field(Field::Name, value)),
+                    .on_input(|value| Message::Field(Field::Name, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
             ))
             .add(field_column(
                 "Generic name",
                 Some("A short description of the kind of application, like \"Web Browser\"."),
                 widget::text_input::text_input("Generic name", &form.fields.generic_name)
-                    .on_input(|value| Message::Field(Field::GenericName, value)),
+                    .on_input(|value| Message::Field(Field::GenericName, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
             ))
             .add(field_column(
                 "Comment",
                 Some("A short description shown as a tooltip in menus."),
                 widget::text_input::text_input("Description", &form.fields.comment)
-                    .on_input(|value| Message::Field(Field::Comment, value)),
+                    .on_input(|value| Message::Field(Field::Comment, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
             ))
             .add(field_column(
                 "Icon",
@@ -2567,7 +2595,7 @@ impl AppModel {
                         widget::row::with_capacity(3)
                             .push(
                                 widget::text_input::text_input("Icon name", &form.fields.icon)
-                                    .on_input(|value| Message::Field(Field::Icon, value))
+                                    .on_input(|value| Message::Field(Field::Icon, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred)
                                     .width(Length::Fill),
                             )
                             .push(widget::button::standard("Browse").on_press(Message::BrowseIcons(IconTarget::Main)))
@@ -2584,7 +2612,7 @@ impl AppModel {
                 "Spec version",
                 Some("Desktop Entry Specification version this file follows, for example 1.1. Leave empty to omit it."),
                 widget::text_input::text_input("Optional, for example 1.1", &form.fields.version)
-                    .on_input(|value| Message::Field(Field::Version, value)),
+                    .on_input(|value| Message::Field(Field::Version, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
             ));
 
         let menu = widget::settings::section::<Message>()
@@ -2593,37 +2621,37 @@ impl AppModel {
                 "Categories",
                 Some("Separate categories with semicolons, for example: Development;Utility;"),
                 widget::text_input::text_input("Category;Another;", &form.fields.categories)
-                    .on_input(|value| Message::Field(Field::Categories, value)),
+                    .on_input(|value| Message::Field(Field::Categories, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
             ))
             .add(field_column(
                 "Keywords",
                 Some("Extra search words, separated by semicolons."),
                 widget::text_input::text_input("keyword;another;", &form.fields.keywords)
-                    .on_input(|value| Message::Field(Field::Keywords, value)),
+                    .on_input(|value| Message::Field(Field::Keywords, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
             ))
             .add(field_column(
                 "MIME types",
                 Some("File types this app can open, separated by semicolons, for example text/plain;"),
                 widget::text_input::text_input("text/plain;image/png;", &form.fields.mime_type)
-                    .on_input(|value| Message::Field(Field::MimeType, value)),
+                    .on_input(|value| Message::Field(Field::MimeType, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
             ))
             .add(field_column(
                 "Actions",
                 Some("Action names, separated by semicolons. Each name needs its own [Desktop Action name] group below."),
                 widget::text_input::text_input("NewWindow;OpenFolder;", &form.fields.actions)
-                    .on_input(|value| Message::Field(Field::Actions, value)),
+                    .on_input(|value| Message::Field(Field::Actions, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
             ))
             .add(field_column(
                 "Only show in",
                 Some("Show only in these desktops, separated by semicolons, for example COSMIC;. Leave empty if you do not use it. Use this or Not show in, not both."),
                 widget::text_input::text_input("COSMIC;", &form.fields.only_show_in)
-                    .on_input(|value| Message::Field(Field::OnlyShowIn, value)),
+                    .on_input(|value| Message::Field(Field::OnlyShowIn, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
             ))
             .add(field_column(
                 "Not show in",
                 Some("Hide in these desktops, separated by semicolons, for example GNOME;. Leave empty if you do not use it. Use this or Only show in, not both."),
                 widget::text_input::text_input("GNOME;", &form.fields.not_show_in)
-                    .on_input(|value| Message::Field(Field::NotShowIn, value)),
+                    .on_input(|value| Message::Field(Field::NotShowIn, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
             ))
             .add(
                 widget::settings::item::builder("Hide app")
@@ -2642,19 +2670,19 @@ impl AppModel {
                 "Command",
                 Some("The executable and arguments. Field codes like %U or %F are allowed."),
                 widget::text_input::text_input("command %U", &form.fields.exec)
-                    .on_input(|value| Message::Field(Field::Exec, value)),
+                    .on_input(|value| Message::Field(Field::Exec, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
             ))
             .add(field_column(
                 "Test command",
                 Some("Optional path or name of the program. The menu shows this app only if the program exists."),
                 widget::text_input::text_input("Optional", &form.fields.try_exec)
-                    .on_input(|value| Message::Field(Field::TryExec, value)),
+                    .on_input(|value| Message::Field(Field::TryExec, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
             ))
             .add(field_column(
                 "Working directory",
                 Some("Optional directory to start the application in."),
                 widget::text_input::text_input("Optional", &form.fields.working_dir)
-                    .on_input(|value| Message::Field(Field::WorkingDir, value)),
+                    .on_input(|value| Message::Field(Field::WorkingDir, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
             ))
             .add(
                 widget::settings::item::builder("Run in terminal")
@@ -2681,7 +2709,7 @@ impl AppModel {
                 "Window class",
                 Some("Optional window class name for the start icon."),
                 widget::text_input::text_input("Optional", &form.fields.startup_wm_class)
-                    .on_input(|value| Message::Field(Field::StartupWMClass, value)),
+                    .on_input(|value| Message::Field(Field::StartupWMClass, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
             ));
 
         let mut column = widget::column::with_capacity(4 + form.fields.actions_groups.len() * 2)
@@ -2708,20 +2736,20 @@ impl AppModel {
                     "Name",
                     Some("Required. The label shown for this action."),
                     widget::text_input::text_input("Action name", &action.name)
-                        .on_input(move |value| Message::ActionField(index, ActionField::Name, value)),
+                        .on_input(move |value| Message::ActionField(index, ActionField::Name, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
                 ))
                 .add(field_column(
                     "Command",
                     Some("The executable and arguments for this action. Field codes like %U or %F are allowed."),
                     widget::text_input::text_input("command %U", &action.exec)
-                        .on_input(move |value| Message::ActionField(index, ActionField::Exec, value)),
+                        .on_input(move |value| Message::ActionField(index, ActionField::Exec, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
                 ))
                 .add(field_column(
                     "Icon",
                     Some("Optional icon name or path for this action. Leave empty to omit it. Use Browse or Choose file to pick one."),
                     widget::column::with_capacity(2)
                         .push(widget::row::with_capacity(3)
-                            .push(widget::text_input::text_input("Optional", &action.icon).on_input(move |value| Message::ActionField(index, ActionField::Icon, value)).width(Length::Fill))
+                            .push(widget::text_input::text_input("Optional", &action.icon).on_input(move |value| Message::ActionField(index, ActionField::Icon, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred).width(Length::Fill))
                             .push(widget::button::standard("Browse").on_press(Message::BrowseIcons(IconTarget::Action(index))))
                             .push(widget::button::standard("Choose file").on_press(Message::ChooseIconFile(IconTarget::Action(index))))
                             .spacing(8)
