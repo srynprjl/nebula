@@ -167,6 +167,49 @@ impl EntryFields {
         !self.no_display && !self.hidden
     }
 
+    /// Simple checks for a broken menu entry. `icon_found` says whether
+    /// an icon theme name can be found. Returns one text per problem.
+    pub fn problems(&self, icon_found: &mut dyn FnMut(&str) -> bool) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.name.trim().is_empty() {
+            problems.push("Name is empty.".to_owned());
+        }
+        if self.exec.trim().is_empty() {
+            problems.push("Command is empty.".to_owned());
+        } else {
+            let program = exec_program(&self.exec);
+            if !program_exists(program) {
+                problems.push(format!("Command program '{program}' was not found."));
+            }
+        }
+        let test = self.try_exec.trim();
+        if !test.is_empty() && !program_exists(exec_program(test)) {
+            problems.push(format!("Test command program '{test}' was not found."));
+        }
+        let icon = self.icon.trim();
+        if icon.starts_with('/') || icon.starts_with("~/") || icon.starts_with("file://") {
+            if !icon_path_exists(icon) {
+                problems.push(format!("Icon file '{icon}' was not found."));
+            }
+        } else if !icon.is_empty() && !icon_found(icon) {
+            problems.push(format!("Icon '{icon}' was not found."));
+        }
+        for action in &self.actions_groups {
+            if action.exec.trim().is_empty() {
+                problems.push(format!("Action {} has no command.", action.id));
+            } else {
+                let program = exec_program(&action.exec);
+                if !program_exists(program) {
+                    problems.push(format!(
+                        "Action {} command program '{program}' was not found.",
+                        action.id
+                    ));
+                }
+            }
+        }
+        problems
+    }
+
     /// Set `NoDisplay` from the shown state.
     ///
     /// Hide sets `NoDisplay=true` only. The app leaves the menu, but the
@@ -348,6 +391,92 @@ fn read_entry(source: Source, file_name: String, path: PathBuf) -> Option<Deskto
         path,
         fields,
     })
+}
+
+/// The program word of an `Exec` value. Quotes are removed.
+/// Leading `env` and `NAME=value` words are skipped.
+pub fn exec_program(exec: &str) -> &str {
+    let mut rest = exec.trim();
+    while !rest.is_empty() {
+        let (word, after) = split_first_word(rest);
+        let is_assignment = word.contains('=') && !word.starts_with('=');
+        if word == "env" || is_assignment {
+            rest = after;
+            continue;
+        }
+        return word;
+    }
+    ""
+}
+
+fn split_first_word(text: &str) -> (&str, &str) {
+    let text = text.trim_start();
+    for quote in ['"', '\''] {
+        if let Some(after) = text.strip_prefix(quote) {
+            return match after.split_once(quote) {
+                Some((word, rest)) => (word, rest.trim_start()),
+                None => (after, ""),
+            };
+        }
+    }
+    match text.split_once(char::is_whitespace) {
+        Some((word, rest)) => (word, rest.trim_start()),
+        None => (text, ""),
+    }
+}
+
+fn icon_path_exists(icon: &str) -> bool {
+    let path = if let Some(uri_path) = icon.strip_prefix("file://") {
+        PathBuf::from(uri_path)
+    } else if let Some(home_path) = icon.strip_prefix("~/") {
+        match std::env::var_os("HOME") {
+            Some(home) => PathBuf::from(home).join(home_path),
+            None => return false,
+        }
+    } else {
+        PathBuf::from(icon)
+    };
+    path.is_file()
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return path
+            .metadata()
+            .is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0);
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// True when a program is a file path that exists, or a name in `PATH`.
+pub fn program_exists(program: &str) -> bool {
+    let program = program.trim();
+    if program.is_empty() {
+        return false;
+    }
+    if program.contains('/') || program.starts_with("~/") {
+        let path = if let Some(home_path) = program.strip_prefix("~/") {
+            match std::env::var_os("HOME") {
+                Some(home) => PathBuf::from(home).join(home_path),
+                None => return false,
+            }
+        } else {
+            PathBuf::from(program)
+        };
+        return is_executable_file(&path);
+    }
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| is_executable_file(&dir.join(program)))
 }
 
 /// Compare two strings by lowercase letters without building new strings.
@@ -1245,6 +1374,43 @@ mod tests {
         let back = parse_fields(&rendered).unwrap();
         assert_eq!(back.actions_groups.len(), 1);
         assert_eq!(back.actions_groups[0].id, "new");
+    }
+
+    #[test]
+    fn problems_find_missing_program_and_fields() {
+        let mut fields = EntryFields {
+            name: "App".into(),
+            exec: "sh -c true".into(),
+            icon: "known-icon".into(),
+            try_exec: "definitely-not-a-real-program-xyz".into(),
+            ..EntryFields::default()
+        };
+        let mut icon_found = |name: &str| name == "known-icon";
+        let problems = fields.problems(&mut icon_found);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("definitely-not-a-real-program-xyz"));
+
+        let empty = EntryFields::default();
+        let mut none = |_: &str| false;
+        let problems = empty.problems(&mut none);
+        assert!(problems.iter().any(|p| p.contains("Name is empty")));
+        assert!(problems.iter().any(|p| p.contains("Command is empty")));
+
+        fields.exec = "/no/such/program --flag".into();
+        fields.icon = "missing-icon".into();
+        fields.try_exec.clear();
+        let problems = fields.problems(&mut none);
+        assert!(problems.iter().any(|p| p.contains("/no/such/program")));
+        assert!(problems.iter().any(|p| p.contains("missing-icon")));
+    }
+
+    #[test]
+    fn exec_program_skips_env_and_quotes() {
+        assert_eq!(exec_program("sh -c true"), "sh");
+        assert_eq!(exec_program("\"my app\" --flag"), "my app");
+        assert_eq!(exec_program("env FOO=bar app --x"), "app");
+        assert_eq!(exec_program("FOO=bar app"), "app");
+        assert_eq!(exec_program(""), "");
     }
 
     #[test]

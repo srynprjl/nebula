@@ -1205,6 +1205,12 @@ impl AppModel {
         self.nav.active_data::<Page>().copied().unwrap_or(Page::All)
     }
 
+    /// Problems in the open entry: empty fields, a missing program,
+    /// or an icon that cannot be found. Icon names use the icon cache.
+    fn entry_problems(&self, fields: &EntryFields) -> Vec<String> {
+        fields.problems(&mut |icon| cached_icon_handle(icon).is_some())
+    }
+
     fn update_title(&mut self) -> Task<cosmic::Action<Message>> {
         let page = self.active_page();
         self.set_header_title(WINDOW_TITLE.to_owned());
@@ -2603,6 +2609,35 @@ impl AppModel {
                     .width(Length::Fill),
             );
         }
+
+        let problems = self.entry_problems(&form.fields);
+        let check_row = if problems.is_empty() {
+            widget::row::with_capacity(2)
+                .push(widget::icon::from_name("emblem-ok-symbolic").size(16))
+                .push(widget::text::caption("Check: no problems found."))
+                .spacing(space.space_xs)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+        } else {
+            let mut list = widget::column::with_capacity(problems.len() + 1)
+                .push(widget::text::body("Check found problems:"))
+                .spacing(2);
+            for problem in &problems {
+                list = list.push(widget::text::caption(format!("• {problem}")));
+            }
+            widget::row::with_capacity(2)
+                .push(widget::icon::from_name("dialog-warning-symbolic").size(16))
+                .push(list)
+                .spacing(space.space_xs)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+        };
+        editor = editor.push(
+            widget::container(check_row)
+                .class(cosmic::theme::Container::Card)
+                .padding(space.space_xs)
+                .width(Length::Fill),
+        );
 
         if form.key.source == Source::System && !desktop::is_writable(&form.path) {
             let banner_row = widget::row::with_capacity(2)
