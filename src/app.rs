@@ -243,7 +243,8 @@ pub enum Message {
     CloseAbout,
     CopyPath,
     WindowResized(Size),
-    WindowSizeSettled(Size),
+    /// A timer tick while a new window size waits to be saved.
+    WindowSizeTick,
     TextFieldFocused,
     TextFieldBlurred,
     Refresh,
@@ -784,7 +785,7 @@ impl cosmic::Application for AppModel {
         // closing and this shows the prompt in the same window. On COSMIC
         // this event does not fire; on_close_requested above handles it.
         // Keyboard events drive the shortcuts.
-        cosmic::iced::event::listen_with(|event, _status, _id| match event {
+        let events = cosmic::iced::event::listen_with(|event, _status, _id| match event {
             cosmic::iced::Event::Window(window::Event::CloseRequested) => {
                 Some(Message::CloseRequested)
             }
@@ -799,7 +800,19 @@ impl cosmic::Application for AppModel {
             }) => shortcut_action(&key, modifiers, Some(&physical_key))
                 .map(Message::Shortcut),
             _ => None,
-        })
+        });
+        // A timer runs only while a new window size is not saved yet.
+        // Each resize just updates the size. The next tick saves the
+        // last size, so a drag-resize writes the settings once.
+        if self.window_size != self.saved_window_size {
+            Subscription::batch(vec![
+                events,
+                cosmic::iced::time::every(std::time::Duration::from_millis(500))
+                    .map(|_| Message::WindowSizeTick),
+            ])
+        } else {
+            events
+        }
     }
 
     fn nav_model(&self) -> Option<&nav_bar::Model> {
@@ -929,28 +942,14 @@ impl cosmic::Application for AppModel {
                 }
             }
             Message::WindowResized(size) => {
-                if size.width > 0.0 && size.height > 0.0 && size != self.window_size {
-                    self.window_size = size;
-                    // Wait until the size stops changing for a moment,
-                    // then write it to settings once.
-                    return cosmic::Task::perform(
-                        async move {
-                            let (sender, receiver) = cosmic::iced::futures::channel::oneshot::channel();
-                            std::thread::spawn(move || {
-                                std::thread::sleep(std::time::Duration::from_millis(600));
-                                let _ = sender.send(size);
-                            });
-                            receiver.await.unwrap_or(size)
-                        },
-                        |size| cosmic::Action::App(Message::WindowSizeSettled(size)),
-                    );
+                if size.width > 0.0 && size.height > 0.0 {
+                    let size = settled_window_size(size);
+                    if size != self.window_size {
+                        self.window_size = size;
+                    }
                 }
             }
-            Message::WindowSizeSettled(size) => {
-                if size == self.window_size {
-                    self.persist_window_size();
-                }
-            }
+            Message::WindowSizeTick => self.persist_window_size(),
             Message::CloseAbout => {
                 self.show_about = false;
                 self.text_fields_focused = 0;
@@ -1392,15 +1391,13 @@ impl AppModel {
         if self.window_size == self.saved_window_size {
             return;
         }
-        let size = clamp_window_size(self.window_size.width, self.window_size.height);
-        let width = size.width.round() as usize;
-        let height = size.height.round() as usize;
+        let size = settled_window_size(self.window_size);
         if let Some(config) = &self.config {
             use cosmic::cosmic_config::ConfigSet;
-            let _ = config.set(WINDOW_WIDTH_KEY, width);
-            let _ = config.set(WINDOW_HEIGHT_KEY, height);
-            self.saved_window_size = Size::new(width as f32, height as f32);
+            let _ = config.set(WINDOW_WIDTH_KEY, size.width as usize);
+            let _ = config.set(WINDOW_HEIGHT_KEY, size.height as usize);
         }
+        self.saved_window_size = size;
     }
 
     /// Problems in the open entry: empty fields, a missing program,
@@ -4258,6 +4255,13 @@ fn clamp_window_size(width: f32, height: f32) -> Size {
         width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
         height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
     )
+}
+
+/// A window size clamped to the allowed range and rounded to whole
+/// pixels, so the saved size and the shown size compare equal.
+fn settled_window_size(size: Size) -> Size {
+    let clamped = clamp_window_size(size.width, size.height);
+    Size::new(clamped.width.round(), clamped.height.round())
 }
 
 /// The window size saved from the last run, or the default size.
