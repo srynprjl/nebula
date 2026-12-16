@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
 
 use cosmic::Application;
 use cosmic::app::Core;
@@ -229,6 +230,8 @@ pub enum Message {
     CancelClose,
     /// Escape key: close a picker or cancel a prompt.
     Escape,
+    /// A key from the shortcut table was pressed.
+    Shortcut(ShortcutAction),
     DiscardAll,
     Revert,
     Delete,
@@ -266,6 +269,37 @@ impl menu::action::MenuAction for MenuAction {
             Self::ShowLocal => Message::GoTo(Page::Local),
             Self::Settings => Message::GoTo(Page::Settings),
         }
+    }
+}
+
+/// What one keyboard shortcut does. Menu actions send their menu message,
+/// so a menu item and its shortcut share one action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutAction {
+    Menu(MenuAction),
+    UndoLastSave,
+    RedoLastSave,
+    DuplicateApp,
+    FocusSearch,
+    Escape,
+}
+
+impl ShortcutAction {
+    fn message(self) -> Message {
+        use menu::action::MenuAction as _;
+        match self {
+            Self::Menu(action) => action.message(),
+            Self::UndoLastSave => Message::UndoLastSave,
+            Self::RedoLastSave => Message::RedoLastSave,
+            Self::DuplicateApp => Message::DuplicateApp,
+            Self::FocusSearch => Message::FocusSearch,
+            Self::Escape => Message::Escape,
+        }
+    }
+
+    /// Escape still works while typing or while a picker is open.
+    fn always_on(self) -> bool {
+        matches!(self, Self::Escape)
     }
 }
 
@@ -420,7 +454,8 @@ pub struct AppModel {
     icon_browser: Option<IconBrowser>,
     icon_files: Option<IconFiles>,
     /// Icon themes read once, so later opens of the browser are quick.
-    icon_themes: Option<Vec<ThemeIcons>>,
+    /// Shared with the open browser without cloning the icon lists.
+    icon_themes: Option<Rc<Vec<ThemeIcons>>>,
     /// True while the application files are read on a worker thread.
     loading_entries: bool,
     /// Sidebar scroll offset and visible height, for the visible tile rows.
@@ -640,7 +675,8 @@ impl cosmic::Application for AppModel {
                 modifiers,
                 physical_key,
                 ..
-            }) => shortcut_message(&key, modifiers, Some(&physical_key)),
+            }) => shortcut_action(&key, modifiers, Some(&physical_key))
+                .map(Message::Shortcut),
             _ => None,
         })
     }
@@ -709,12 +745,16 @@ impl cosmic::Application for AppModel {
     }
 
     fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
-        if is_editor_shortcut(&message)
-            && (self.shortcut_blocked() || self.text_fields_focused > 0)
-        {
-            return Task::none();
-        }
         match message {
+            Message::Shortcut(action) => {
+                // Escape still works while typing or while a picker is open.
+                if !action.always_on()
+                    && (self.shortcut_blocked() || self.text_fields_focused > 0)
+                {
+                    return Task::none();
+                }
+                return self.update(action.message());
+            }
             Message::TextFieldFocused => {
                 self.text_fields_focused = self.text_fields_focused.saturating_add(1);
             }
@@ -839,7 +879,7 @@ impl cosmic::Application for AppModel {
                 self.icon_files = None;
                 let mut browser = IconBrowser {
                     target,
-                    themes: Vec::new(),
+                    themes: Rc::new(Vec::new()),
                     theme_names: Vec::new(),
                     theme_index: 0,
                     query: String::new(),
@@ -861,7 +901,8 @@ impl cosmic::Application for AppModel {
                 }
             }
             Message::IconThemesLoaded(themes) => {
-                self.icon_themes = Some(themes.clone());
+                let themes = Rc::new(themes);
+                self.icon_themes = Some(Rc::clone(&themes));
                 if let Some(browser) = &mut self.icon_browser
                     && browser.loading
                 {
@@ -1764,26 +1805,24 @@ impl AppModel {
         if browser.loading {
             grid = grid.push(widget::text::body("Reading icon themes. This can take a moment."));
         } else if let Some(theme) = theme {
-            let matched: Vec<&String> = theme
-                .icons
-                .keys()
-                .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
-                .collect();
-            let total_matches = matched.len();
+            let matches = |name: &String| {
+                query.is_empty() || name.to_lowercase().contains(&query)
+            };
+            let total_matches = theme.icons.keys().filter(|name| matches(name)).count();
             let rendered = total_matches.min(browser.limit);
             let mut row = widget::row::with_capacity(6)
                 .spacing(space.space_xs)
                 .align_y(Alignment::Center);
             let mut count = 0usize;
-            for name in matched.iter().take(rendered) {
-                let Some(path) = theme.icons.get(*name) else {
+            for name in theme.icons.keys().filter(|name| matches(name)).take(rendered) {
+                let Some(path) = theme.icons.get(name) else {
                     continue;
                 };
                 count += 1;
                 let tile = widget::row::with_capacity(2)
                     .push(app_icon(path.to_string_lossy().as_ref(), 32))
                     .push(
-                        widget::text::caption((*name).clone())
+                        widget::text::caption(name.clone())
                             .width(Length::Fixed(110.0))
                             .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
                             .ellipsize(cosmic::iced::widget::text::Ellipsize::End(
@@ -1793,16 +1832,16 @@ impl AppModel {
                     .spacing(space.space_xs)
                     .align_y(Alignment::Center);
                 let button = widget::button::custom(tile)
-                    .on_press(Message::PickIcon(PickedIconName((*name).clone())))
+                    .on_press(Message::PickIcon(PickedIconName(name.clone())))
                     .width(Length::Fixed(160.0))
                     .height(Length::Fixed(40.0))
                     .padding(4)
                     .class(cosmic::theme::Button::Text);
                 let button =
-                    widget::mouse_area(button).on_enter(Message::PreviewIcon((*name).clone()));
+                    widget::mouse_area(button).on_enter(Message::PreviewIcon(name.clone()));
                 row = row.push(widget::tooltip(
                     button,
-                    widget::text::caption((*name).clone()),
+                    widget::text::caption(name.clone()),
                     widget::tooltip::Position::Top,
                 ));
                 if count % 4 == 0 {
@@ -1829,21 +1868,17 @@ impl AppModel {
         } else {
             grid = grid.push(widget::text::body("No icon themes were found."));
         }
-        let preview = match browser_preview_name(browser).and_then(|name| {
-            theme.and_then(|theme| theme.icons.get(&name).cloned().map(|path| (name, path)))
-        }) {
-            Some((name, path)) => large_icon_preview(
-                cached_icon_handle(path.to_string_lossy().as_ref()),
-                &name,
-                &format!(
-                    "From the {} theme",
-                    theme
-                        .map(|theme| theme.theme.as_str())
-                        .unwrap_or("selected")
-                ),
-                "Move the mouse over an icon to see it here.",
-            ),
-            None => large_icon_preview(None, "", "", "Move the mouse over an icon to see it here."),
+        let preview = match (theme, browser_preview_name(browser)) {
+            (Some(theme), Some(name)) if theme.icons.contains_key(&name) => {
+                let path = &theme.icons[&name];
+                large_icon_preview(
+                    cached_icon_handle(path.to_string_lossy().as_ref()),
+                    &name,
+                    &format!("From the {} theme", theme.theme),
+                    "Move the mouse over an icon to see it here.",
+                )
+            }
+            _ => large_icon_preview(None, "", "", "Move the mouse over an icon to see it here."),
         };
         let content = widget::column::with_capacity(5)
             .push(widget::text::title2("Choose an icon"))
@@ -2997,7 +3032,7 @@ pub struct PickedIconName(String);
 #[derive(Clone, Debug)]
 struct IconBrowser {
     target: IconTarget,
-    themes: Vec<ThemeIcons>,
+    themes: Rc<Vec<ThemeIcons>>,
     /// Theme names for the dropdown. Kept here, so the view does not
     /// build or leak strings on every redraw.
     theme_names: Vec<String>,
@@ -3015,7 +3050,7 @@ struct IconBrowser {
 
 /// Put a finished theme list into the browser and select the theme
 /// that holds the opening icon, when there is one.
-fn apply_browser_themes(browser: &mut IconBrowser, themes: Vec<ThemeIcons>) {
+fn apply_browser_themes(browser: &mut IconBrowser, themes: Rc<Vec<ThemeIcons>>) {
     let current = browser.current.trim();
     browser.theme_index = themes
         .iter()
@@ -3271,68 +3306,63 @@ fn char_bind(modifiers: &[menu::key_bind::Modifier], key: &str) -> menu::KeyBind
     }
 }
 
-/// Menu shortcut labels. The same keys are handled in `shortcut_message`.
-fn build_key_binds() -> HashMap<menu::KeyBind, MenuAction> {
+/// The one shortcut table. Menu labels come from the same entries, so the
+/// menu text and the key handling cannot drift apart.
+fn shortcuts() -> &'static [(menu::KeyBind, ShortcutAction)] {
+    use ShortcutAction::{DuplicateApp, Escape, FocusSearch, Menu, RedoLastSave, UndoLastSave};
     use menu::key_bind::Modifier::{Ctrl, Shift};
-    let mut binds = HashMap::new();
-    binds.insert(char_bind(&[Ctrl], "n"), MenuAction::NewApp);
-    binds.insert(char_bind(&[Ctrl], "s"), MenuAction::Save);
-    binds.insert(char_bind(&[Ctrl, Shift], "s"), MenuAction::SaveAll);
-    binds.insert(char_bind(&[Ctrl], "r"), MenuAction::Refresh);
-    binds.insert(char_bind(&[Ctrl, Shift], "r"), MenuAction::Revert);
-    binds
+    static TABLE: OnceLock<Vec<(menu::KeyBind, ShortcutAction)>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        vec![
+            (char_bind(&[Ctrl], "n"), Menu(MenuAction::NewApp)),
+            (char_bind(&[Ctrl], "s"), Menu(MenuAction::Save)),
+            (char_bind(&[Ctrl, Shift], "s"), Menu(MenuAction::SaveAll)),
+            (char_bind(&[Ctrl], "r"), Menu(MenuAction::Refresh)),
+            (
+                menu::KeyBind {
+                    modifiers: Vec::new(),
+                    key: Key::Named(keyboard::key::Named::F5),
+                },
+                Menu(MenuAction::Refresh),
+            ),
+            (char_bind(&[Ctrl, Shift], "r"), Menu(MenuAction::Revert)),
+            (char_bind(&[Ctrl], "z"), UndoLastSave),
+            (char_bind(&[Ctrl], "y"), RedoLastSave),
+            (char_bind(&[Ctrl, Shift], "z"), RedoLastSave),
+            (char_bind(&[Ctrl], "d"), DuplicateApp),
+            (char_bind(&[Ctrl], "f"), FocusSearch),
+            (
+                menu::KeyBind {
+                    modifiers: Vec::new(),
+                    key: Key::Named(keyboard::key::Named::Escape),
+                },
+                Escape,
+            ),
+        ]
+    })
 }
 
-/// Map a key press to an app message. None when the key is not a shortcut.
-fn shortcut_message(
+/// Menu shortcut labels, built from the shortcut table.
+fn build_key_binds() -> HashMap<menu::KeyBind, MenuAction> {
+    shortcuts()
+        .iter()
+        .filter_map(|(bind, action)| match action {
+            ShortcutAction::Menu(menu_action) => Some((bind.clone(), *menu_action)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Map a key press to a shortcut. None when the key is not a shortcut.
+fn shortcut_action(
     key: &Key,
     modifiers: Modifiers,
     physical_key: Option<&keyboard::key::Physical>,
-) -> Option<Message> {
-    use menu::key_bind::Modifier::{Ctrl, Shift};
-    if matches!(key, Key::Named(keyboard::key::Named::Escape)) {
-        return Some(Message::Escape);
-    }
-    let binds: Vec<(menu::KeyBind, Message)> = vec![
-        (char_bind(&[Ctrl], "n"), Message::NewApp),
-        (char_bind(&[Ctrl], "s"), Message::Save),
-        (char_bind(&[Ctrl, Shift], "s"), Message::SaveAll),
-        (
-            menu::KeyBind {
-                modifiers: Vec::new(),
-                key: Key::Named(keyboard::key::Named::F5),
-            },
-            Message::Refresh,
-        ),
-        (char_bind(&[Ctrl], "r"), Message::Refresh),
-        (char_bind(&[Ctrl], "z"), Message::UndoLastSave),
-        (char_bind(&[Ctrl], "y"), Message::RedoLastSave),
-        (char_bind(&[Ctrl, Shift], "z"), Message::RedoLastSave),
-        (char_bind(&[Ctrl], "d"), Message::DuplicateApp),
-        (char_bind(&[Ctrl, Shift], "r"), Message::Revert),
-        (char_bind(&[Ctrl], "f"), Message::FocusSearch),
-    ];
-    binds
-        .into_iter()
+) -> Option<ShortcutAction> {
+    shortcuts()
+        .iter()
         .find(|(bind, _)| bind.matches(modifiers, key, physical_key))
-        .map(|(_, message)| message)
-}
-
-/// Editor shortcuts do not run while a picker or the close prompt is open.
-fn is_editor_shortcut(message: &Message) -> bool {
-    matches!(
-        message,
-        Message::NewApp
-            | Message::Save
-            | Message::SaveLocal
-            | Message::SaveAll
-            | Message::Refresh
-            | Message::UndoLastSave
-            | Message::RedoLastSave
-            | Message::DuplicateApp
-            | Message::Revert
-            | Message::FocusSearch
-    )
+        .map(|(_, action)| *action)
 }
 
 /// Open the settings store. Fall back to on if it cannot be opened.
@@ -3362,7 +3392,8 @@ mod hidden_group_tests {
     #[test]
     fn shortcuts_map_save_undo_redo_refresh() {
         let press = |key: &str, modifiers: Modifiers| {
-            shortcut_message(&Key::Character(key.into()), modifiers, None)
+            shortcut_action(&Key::Character(key.into()), modifiers, None)
+                .map(ShortcutAction::message)
         };
         assert!(matches!(press("s", Modifiers::CTRL), Some(Message::Save)));
         assert!(matches!(
@@ -3396,13 +3427,46 @@ mod hidden_group_tests {
         ));
         assert!(press("s", Modifiers::empty()).is_none());
         assert!(matches!(
-            shortcut_message(
+            shortcut_action(
                 &Key::Named(keyboard::key::Named::Escape),
                 Modifiers::empty(),
                 None
-            ),
+            )
+            .map(ShortcutAction::message),
             Some(Message::Escape)
         ));
+    }
+
+    #[test]
+    fn menu_labels_and_key_handling_share_one_table() {
+        fn modifiers_of(bind: &menu::KeyBind) -> Modifiers {
+            let mut modifiers = Modifiers::empty();
+            for modifier in &bind.modifiers {
+                match modifier {
+                    menu::key_bind::Modifier::Ctrl => modifiers |= Modifiers::CTRL,
+                    menu::key_bind::Modifier::Shift => modifiers |= Modifiers::SHIFT,
+                    _ => {}
+                }
+            }
+            modifiers
+        }
+        let menu_from_table: HashMap<_, _> = shortcuts()
+            .iter()
+            .filter_map(|(bind, action)| match action {
+                ShortcutAction::Menu(menu_action) => Some((bind.clone(), *menu_action)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(build_key_binds(), menu_from_table);
+        for (index, (bind, action)) in shortcuts().iter().enumerate() {
+            assert_eq!(
+                shortcut_action(&bind.key, modifiers_of(bind), None),
+                Some(*action)
+            );
+            for (other, _) in shortcuts().iter().skip(index + 1) {
+                assert_ne!(bind, other, "two shortcuts use the same keys");
+            }
+        }
     }
 
     #[test]
@@ -3418,7 +3482,7 @@ mod hidden_group_tests {
         }];
         let mut browser = IconBrowser {
             target: IconTarget::Main,
-            themes: Vec::new(),
+            themes: Rc::new(Vec::new()),
             theme_names: Vec::new(),
             theme_index: 0,
             query: String::new(),
@@ -3427,7 +3491,7 @@ mod hidden_group_tests {
             loading: true,
             limit: ICON_PAGE,
         };
-        apply_browser_themes(&mut browser, themes);
+        apply_browser_themes(&mut browser, Rc::new(themes));
         assert!(!browser.loading);
         assert_eq!(browser.theme_index, 1);
         assert_eq!(browser.theme_names, vec!["first", "second"]);
@@ -3585,7 +3649,7 @@ mod hidden_group_tests {
         };
         let make_browser = |current: &str, hovered: Option<&str>, query: &str| IconBrowser {
             target: IconTarget::Main,
-            themes: vec![theme.clone()],
+            themes: Rc::new(vec![theme.clone()]),
             theme_names: vec![theme.theme.clone()],
             theme_index: 0,
             query: query.to_owned(),
