@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use cosmic::Application;
 use cosmic::app::Core;
 use cosmic::iced::alignment::{Horizontal, Vertical};
+use cosmic::iced::keyboard::{self, Key, Modifiers};
 use cosmic::iced::window;
 use cosmic::iced::{Alignment, Length, Size, Subscription};
 use cosmic::prelude::*;
@@ -36,6 +37,10 @@ const TILE_WIDTH: f32 = 100.0;
 // one-line name from making a shorter tile than a two-line name.
 const TILE_HEIGHT: f32 = 104.0;
 const FALLBACK_APP_ICON: &str = "application-x-executable-symbolic";
+/// Widget id of the sidebar search field, for the Ctrl+F shortcut.
+const SEARCH_INPUT_ID: &str = "app-search";
+/// How many icons the browser shows for one step. More load on demand.
+const ICON_PAGE: usize = 120;
 
 static ICON_CACHE: Mutex<Option<HashMap<String, Option<Handle>>>> = Mutex::new(None);
 
@@ -186,10 +191,13 @@ pub enum Message {
     SortBy(usize),
     GroupHiddenApps(bool),
     Refresh,
+    FocusSearch,
     Select(EntryKey),
     Field(Field, String),
     ActionField(usize, ActionField, String),
     BrowseIcons(IconTarget),
+    IconThemesLoaded(Vec<ThemeIcons>),
+    ShowMoreIcons,
     IconSearchChanged(String),
     IconThemeSelected(usize),
     PickIcon(PickedIconName),
@@ -208,6 +216,7 @@ pub enum Message {
     AddAction,
     RemoveAction(usize),
     UndoLastSave,
+    RedoLastSave,
     DuplicateApp,
     Save,
     SaveLocal,
@@ -221,6 +230,8 @@ pub enum Message {
     ReopenedWindow(window::Id),
     CloseWithoutSaving,
     CancelClose,
+    /// Escape key: close a picker or cancel a prompt.
+    Escape,
     DiscardAll,
     Revert,
     Delete,
@@ -399,8 +410,12 @@ pub struct AppModel {
     confirm_delete: bool,
     icon_browser: Option<IconBrowser>,
     icon_files: Option<IconFiles>,
+    /// Icon themes read once, so later opens of the browser are quick.
+    icon_themes: Option<Vec<ThemeIcons>>,
     /// Last backup made by a save. File to restore, and the entry it came from.
     last_backup: Option<(PathBuf, EntryKey)>,
+    /// File content before the last undo. Redo writes it back.
+    last_redo: Option<(PathBuf, EntryKey, Vec<u8>)>,
 }
 
 impl cosmic::Application for AppModel {
@@ -483,7 +498,7 @@ impl cosmic::Application for AppModel {
         let mut app = AppModel {
             core,
             nav,
-            key_binds: HashMap::new(),
+            key_binds: build_key_binds(),
             about,
             entries: scan.entries,
             system_dir,
@@ -502,7 +517,9 @@ impl cosmic::Application for AppModel {
             confirm_delete: false,
             icon_browser: None,
             icon_files: None,
+            icon_themes: None,
             last_backup: None,
+            last_redo: None,
         };
         app.set_header_title(WINDOW_TITLE.to_owned());
         let command = app.update_title();
@@ -573,12 +590,18 @@ impl cosmic::Application for AppModel {
         // non-COSMIC Wayland), exit_on_close(false) stops the window from
         // closing and this shows the prompt in the same window. On COSMIC
         // this event does not fire; on_close_requested above handles it.
-        cosmic::iced::event::listen_with(|event, _status, _id| {
-            if let cosmic::iced::Event::Window(window::Event::CloseRequested) = event {
+        // Keyboard events drive the shortcuts.
+        cosmic::iced::event::listen_with(|event, _status, _id| match event {
+            cosmic::iced::Event::Window(window::Event::CloseRequested) => {
                 Some(Message::CloseRequested)
-            } else {
-                None
             }
+            cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                physical_key,
+                ..
+            }) => shortcut_message(&key, modifiers, Some(&physical_key)),
+            _ => None,
         })
     }
 
@@ -631,6 +654,9 @@ impl cosmic::Application for AppModel {
     }
 
     fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
+        if self.shortcut_blocked() && is_editor_shortcut(&message) {
+            return Task::none();
+        }
         match message {
             Message::Search(query) => {
                 self.query = query;
@@ -653,6 +679,10 @@ impl cosmic::Application for AppModel {
                 }
             }
             Message::Refresh => self.refresh(true),
+            Message::FocusSearch => {
+                return widget::text_input::focus(widget::Id::new(SEARCH_INPUT_ID))
+                    .map(cosmic::Action::App);
+            }
             Message::Select(key) => self.select(key),
             Message::AddAction => {
                 if let Some(form) = &mut self.form {
@@ -687,6 +717,7 @@ impl cosmic::Application for AppModel {
                 self.sync_draft();
             }
             Message::UndoLastSave => self.undo_last_save(),
+            Message::RedoLastSave => self.redo_last_undo(),
             Message::DuplicateApp => self.duplicate_app(),
             Message::ActionField(index, field, value) => {
                 if let Some(form) = &mut self.form
@@ -703,7 +734,6 @@ impl cosmic::Application for AppModel {
                 self.sync_draft();
             }
             Message::BrowseIcons(target) => {
-                let themes = icons::scan_icon_themes();
                 let current = match target {
                     IconTarget::Main => self.form.as_ref().map(|form| form.fields.icon.clone()),
                     IconTarget::Action(index) => self
@@ -713,23 +743,56 @@ impl cosmic::Application for AppModel {
                         .map(|action| action.icon.clone()),
                 }
                 .unwrap_or_default();
-                let theme_index = themes
-                    .iter()
-                    .position(|theme| theme.icons.contains_key(current.trim()))
-                    .unwrap_or(0);
                 self.icon_files = None;
-                self.icon_browser = Some(IconBrowser {
+                let mut browser = IconBrowser {
                     target,
-                    themes,
-                    theme_index,
+                    themes: Vec::new(),
+                    theme_names: Vec::new(),
+                    theme_index: 0,
                     query: String::new(),
-                    current: current,
+                    current,
                     hovered: None,
-                });
+                    loading: true,
+                    limit: ICON_PAGE,
+                };
+                if let Some(themes) = self.icon_themes.clone() {
+                    apply_browser_themes(&mut browser, themes);
+                    self.icon_browser = Some(browser);
+                } else {
+                    // Scan the icon folders on a worker thread, so the
+                    // window shows the picker at once and stays responsive.
+                    self.icon_browser = Some(browser);
+                    return cosmic::Task::perform(
+                        async {
+                            let (sender, receiver) =
+                                cosmic::iced::futures::channel::oneshot::channel();
+                            std::thread::spawn(move || {
+                                let _ = sender.send(icons::scan_icon_themes());
+                            });
+                            receiver.await.unwrap_or_default()
+                        },
+                        |themes| cosmic::Action::App(Message::IconThemesLoaded(themes)),
+                    );
+                }
+            }
+            Message::IconThemesLoaded(themes) => {
+                self.icon_themes = Some(themes.clone());
+                if let Some(browser) = &mut self.icon_browser
+                    && browser.loading
+                {
+                    apply_browser_themes(browser, themes);
+                }
+            }
+            Message::ShowMoreIcons => {
+                if let Some(browser) = &mut self.icon_browser {
+                    browser.limit += ICON_PAGE;
+                }
             }
             Message::IconSearchChanged(value) => {
                 if let Some(browser) = &mut self.icon_browser {
                     browser.query = value;
+                    browser.limit = ICON_PAGE;
+                    browser.hovered = None;
                 }
             }
             Message::PreviewIcon(name) => {
@@ -747,6 +810,8 @@ impl cosmic::Application for AppModel {
                     && browser.themes.get(index).is_some()
                 {
                     browser.theme_index = index;
+                    browser.limit = ICON_PAGE;
+                    browser.hovered = None;
                 }
             }
             Message::PickIcon(name) => {
@@ -887,6 +952,16 @@ impl cosmic::Application for AppModel {
             Message::CancelClose => {
                 self.confirm_close = false;
                 self.close_after_save = false;
+            }
+            Message::Escape => {
+                if self.icon_browser.take().is_some() || self.icon_files.take().is_some() {
+                    // A picker was open and is now closed.
+                } else if self.confirm_delete {
+                    self.confirm_delete = false;
+                } else if self.confirm_close {
+                    self.confirm_close = false;
+                    self.close_after_save = false;
+                }
             }
             Message::DiscardAll => {
                 self.drafts.clear();
@@ -1264,8 +1339,12 @@ impl AppModel {
                 self.system_dir.join(&entry_key.file_name)
             }
         });
+        // Keep the current file so Redo can write it back.
+        let before_undo = fs::read(&target).ok();
         match fs::copy(&backup, &target) {
             Ok(_) => {
+                self.last_redo = before_undo
+                    .map(|bytes| (target.clone(), entry_key.clone(), bytes));
                 self.reload_entries();
                 self.drafts.remove(&entry_key);
                 if self.selected.as_ref() == Some(&entry_key) {
@@ -1287,6 +1366,43 @@ impl AppModel {
                 )));
             }
         }
+    }
+
+    /// Write back the file content that Undo replaced.
+    fn redo_last_undo(&mut self) {
+        let Some((target, entry_key, bytes)) = self.last_redo.take() else {
+            return;
+        };
+        match fs::write(&target, bytes) {
+            Ok(()) => {
+                self.reload_entries();
+                if self.selected.as_ref() == Some(&entry_key) {
+                    self.load_entry_fresh(entry_key.clone());
+                }
+                if self.form.as_ref().is_some_and(|form| form.key == entry_key) {
+                    self.load_entry_fresh(entry_key.clone());
+                }
+                let backup = desktop::backup_path(&target);
+                if backup.exists() {
+                    self.last_backup = Some((backup, entry_key));
+                }
+                self.status = Some(Status::success(format!(
+                    "Redid the last save for {}.",
+                    target.display()
+                )));
+            }
+            Err(error) => {
+                self.status = Some(Status::error(format!(
+                    "Could not redo the last save: {error}"
+                )));
+            }
+        }
+    }
+
+    /// True while a picker or the close prompt is open. Shortcuts for the
+    /// editor do not run then.
+    fn shortcut_blocked(&self) -> bool {
+        self.icon_browser.is_some() || self.icon_files.is_some() || self.confirm_close
     }
 
     /// Find a local file name that is not in use.
@@ -1330,6 +1446,7 @@ impl AppModel {
                 if backup.exists() {
                     self.last_backup = Some((backup, form.key.clone()));
                 }
+                self.last_redo = None;
                 self.finish_save(&form, &saved_path, force_local);
             }
             Err(error) => {
@@ -1346,6 +1463,7 @@ impl AppModel {
         if backup.exists() {
             self.last_backup = Some((backup, form.key.clone()));
         }
+        self.last_redo = None;
         Ok(())
     }
 
@@ -1534,34 +1652,34 @@ impl AppModel {
 
     fn view_icon_browser<'a>(&self, browser: &'a IconBrowser) -> Element<'a, Message> {
         let space = cosmic::theme::spacing();
-        let theme_names: Vec<String> = browser
-            .themes
-            .iter()
-            .map(|theme| theme.theme.clone())
-            .collect();
-        let theme_names: &'static [String] = theme_names.leak();
-        let query_owned = browser.query.clone();
-        let query: &'static str = query_owned.leak();
-        let _ = query;
         let theme = browser.themes.get(browser.theme_index);
         let query = browser.query.trim().to_lowercase();
         let mut grid = widget::column::with_capacity(64)
             .spacing(space.space_xs)
             .width(Length::Fill);
-        if let Some(theme) = theme {
+        if browser.loading {
+            grid = grid.push(widget::text::body("Reading icon themes. This can take a moment."));
+        } else if let Some(theme) = theme {
+            let matched: Vec<&String> = theme
+                .icons
+                .keys()
+                .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
+                .collect();
+            let total_matches = matched.len();
+            let rendered = total_matches.min(browser.limit);
             let mut row = widget::row::with_capacity(6)
                 .spacing(space.space_xs)
                 .align_y(Alignment::Center);
             let mut count = 0usize;
-            for (name, path) in &theme.icons {
-                if !query.is_empty() && !name.to_lowercase().contains(&query) {
+            for name in matched.iter().take(rendered) {
+                let Some(path) = theme.icons.get(*name) else {
                     continue;
-                }
+                };
                 count += 1;
                 let tile = widget::row::with_capacity(2)
                     .push(app_icon(path.to_string_lossy().as_ref(), 32))
                     .push(
-                        widget::text::caption(name.clone())
+                        widget::text::caption((*name).clone())
                             .width(Length::Fixed(110.0))
                             .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
                             .ellipsize(cosmic::iced::widget::text::Ellipsize::End(
@@ -1571,16 +1689,16 @@ impl AppModel {
                     .spacing(space.space_xs)
                     .align_y(Alignment::Center);
                 let button = widget::button::custom(tile)
-                    .on_press(Message::PickIcon(PickedIconName(name.clone())))
+                    .on_press(Message::PickIcon(PickedIconName((*name).clone())))
                     .width(Length::Fixed(160.0))
                     .height(Length::Fixed(40.0))
                     .padding(4)
                     .class(cosmic::theme::Button::Text);
                 let button =
-                    widget::mouse_area(button).on_enter(Message::PreviewIcon(name.clone()));
+                    widget::mouse_area(button).on_enter(Message::PreviewIcon((*name).clone()));
                 row = row.push(widget::tooltip(
                     button,
-                    widget::text::caption(name.clone()),
+                    widget::text::caption((*name).clone()),
                     widget::tooltip::Position::Top,
                 ));
                 if count % 4 == 0 {
@@ -1593,8 +1711,16 @@ impl AppModel {
             if count % 4 != 0 {
                 grid = grid.push(row);
             }
-            if count == 0 {
+            if total_matches == 0 {
                 grid = grid.push(widget::text::body("No icons match the search."));
+            } else if total_matches > rendered {
+                grid = grid.push(
+                    widget::button::standard(format!(
+                        "Show more icons ({} left)",
+                        total_matches - rendered
+                    ))
+                    .on_press(Message::ShowMoreIcons),
+                );
             }
         } else {
             grid = grid.push(widget::text::body("No icon themes were found."));
@@ -1626,7 +1752,7 @@ impl AppModel {
                     )
                     .push(
                         widget::dropdown::dropdown(
-                            &theme_names[..],
+                            &browser.theme_names[..],
                             Some(browser.theme_index),
                             Message::IconThemeSelected,
                         )
@@ -1852,6 +1978,7 @@ impl AppModel {
             .collect::<HashSet<_>>();
 
         let search = widget::text_input::search_input("Search applications", &self.query)
+            .id(widget::Id::new(SEARCH_INPUT_ID))
             .on_input(Message::Search)
             .on_clear(Message::ClearSearch);
 
@@ -2481,6 +2608,9 @@ impl AppModel {
         let undo_button = widget::button::standard("Undo last save")
             .on_press_maybe(self.last_backup.is_some().then_some(Message::UndoLastSave));
         actions = actions.push(undo_button);
+        let redo_button = widget::button::standard("Redo last save")
+            .on_press_maybe(self.last_redo.is_some().then_some(Message::RedoLastSave));
+        actions = actions.push(redo_button);
 
         if form.key.source == Source::Local && !form.is_new && !self.confirm_delete {
             actions =
@@ -2663,12 +2793,32 @@ pub struct PickedIconName(String);
 struct IconBrowser {
     target: IconTarget,
     themes: Vec<ThemeIcons>,
+    /// Theme names for the dropdown. Kept here, so the view does not
+    /// build or leak strings on every redraw.
+    theme_names: Vec<String>,
     theme_index: usize,
     query: String,
     /// Icon name the field had when the browser opened.
     current: String,
     /// Icon name under the mouse. It drives the large preview.
     hovered: Option<String>,
+    /// True while the icon folders are still being read.
+    loading: bool,
+    /// How many matching icons to show now.
+    limit: usize,
+}
+
+/// Put a finished theme list into the browser and select the theme
+/// that holds the opening icon, when there is one.
+fn apply_browser_themes(browser: &mut IconBrowser, themes: Vec<ThemeIcons>) {
+    let current = browser.current.trim();
+    browser.theme_index = themes
+        .iter()
+        .position(|theme| theme.icons.contains_key(current))
+        .unwrap_or(0);
+    browser.theme_names = themes.iter().map(|theme| theme.theme.clone()).collect();
+    browser.themes = themes;
+    browser.loading = false;
 }
 
 /// The icon to show in the large preview of the icon browser.
@@ -2896,6 +3046,78 @@ fn field_column<'a>(
         .into()
 }
 
+/// Build a character key bind with the given modifiers.
+fn char_bind(modifiers: &[menu::key_bind::Modifier], key: &str) -> menu::KeyBind {
+    menu::KeyBind {
+        modifiers: modifiers.to_vec(),
+        key: Key::Character(key.into()),
+    }
+}
+
+/// Menu shortcut labels. The same keys are handled in `shortcut_message`.
+fn build_key_binds() -> HashMap<menu::KeyBind, MenuAction> {
+    use menu::key_bind::Modifier::{Ctrl, Shift};
+    let mut binds = HashMap::new();
+    binds.insert(char_bind(&[Ctrl], "n"), MenuAction::NewApp);
+    binds.insert(char_bind(&[Ctrl], "s"), MenuAction::Save);
+    binds.insert(char_bind(&[Ctrl, Shift], "s"), MenuAction::SaveAll);
+    binds.insert(char_bind(&[Ctrl], "r"), MenuAction::Refresh);
+    binds.insert(char_bind(&[Ctrl, Shift], "r"), MenuAction::Revert);
+    binds
+}
+
+/// Map a key press to an app message. None when the key is not a shortcut.
+fn shortcut_message(
+    key: &Key,
+    modifiers: Modifiers,
+    physical_key: Option<&keyboard::key::Physical>,
+) -> Option<Message> {
+    use menu::key_bind::Modifier::{Ctrl, Shift};
+    if matches!(key, Key::Named(keyboard::key::Named::Escape)) {
+        return Some(Message::Escape);
+    }
+    let binds: Vec<(menu::KeyBind, Message)> = vec![
+        (char_bind(&[Ctrl], "n"), Message::NewApp),
+        (char_bind(&[Ctrl], "s"), Message::Save),
+        (char_bind(&[Ctrl, Shift], "s"), Message::SaveAll),
+        (
+            menu::KeyBind {
+                modifiers: Vec::new(),
+                key: Key::Named(keyboard::key::Named::F5),
+            },
+            Message::Refresh,
+        ),
+        (char_bind(&[Ctrl], "r"), Message::Refresh),
+        (char_bind(&[Ctrl], "z"), Message::UndoLastSave),
+        (char_bind(&[Ctrl], "y"), Message::RedoLastSave),
+        (char_bind(&[Ctrl, Shift], "z"), Message::RedoLastSave),
+        (char_bind(&[Ctrl], "d"), Message::DuplicateApp),
+        (char_bind(&[Ctrl, Shift], "r"), Message::Revert),
+        (char_bind(&[Ctrl], "f"), Message::FocusSearch),
+    ];
+    binds
+        .into_iter()
+        .find(|(bind, _)| bind.matches(modifiers, key, physical_key))
+        .map(|(_, message)| message)
+}
+
+/// Editor shortcuts do not run while a picker or the close prompt is open.
+fn is_editor_shortcut(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::NewApp
+            | Message::Save
+            | Message::SaveLocal
+            | Message::SaveAll
+            | Message::Refresh
+            | Message::UndoLastSave
+            | Message::RedoLastSave
+            | Message::DuplicateApp
+            | Message::Revert
+            | Message::FocusSearch
+    )
+}
+
 /// Open the settings store. Fall back to on if it cannot be opened.
 fn load_config() -> Option<cosmic::cosmic_config::Config> {
     cosmic::cosmic_config::Config::new(APP_ID, CONFIG_VERSION).ok()
@@ -2919,6 +3141,80 @@ fn order_entries(entries: &mut [&DesktopEntry], sort_mode: SortMode, group_hidde
 #[cfg(test)]
 mod hidden_group_tests {
     use super::*;
+
+    #[test]
+    fn shortcuts_map_save_undo_redo_refresh() {
+        let press = |key: &str, modifiers: Modifiers| {
+            shortcut_message(&Key::Character(key.into()), modifiers, None)
+        };
+        assert!(matches!(press("s", Modifiers::CTRL), Some(Message::Save)));
+        assert!(matches!(
+            press("s", Modifiers::CTRL | Modifiers::SHIFT),
+            Some(Message::SaveAll)
+        ));
+        assert!(matches!(
+            press("z", Modifiers::CTRL),
+            Some(Message::UndoLastSave)
+        ));
+        assert!(matches!(
+            press("y", Modifiers::CTRL),
+            Some(Message::RedoLastSave)
+        ));
+        assert!(matches!(
+            press("z", Modifiers::CTRL | Modifiers::SHIFT),
+            Some(Message::RedoLastSave)
+        ));
+        assert!(matches!(
+            press("r", Modifiers::CTRL),
+            Some(Message::Refresh)
+        ));
+        assert!(matches!(press("n", Modifiers::CTRL), Some(Message::NewApp)));
+        assert!(matches!(
+            press("d", Modifiers::CTRL),
+            Some(Message::DuplicateApp)
+        ));
+        assert!(matches!(
+            press("f", Modifiers::CTRL),
+            Some(Message::FocusSearch)
+        ));
+        assert!(press("s", Modifiers::empty()).is_none());
+        assert!(matches!(
+            shortcut_message(
+                &Key::Named(keyboard::key::Named::Escape),
+                Modifiers::empty(),
+                None
+            ),
+            Some(Message::Escape)
+        ));
+    }
+
+    #[test]
+    fn browser_themes_select_current_icon_theme() {
+        let mut icons = std::collections::BTreeMap::new();
+        icons.insert("firefox".to_owned(), PathBuf::from("/x/firefox.png"));
+        let themes = vec![ThemeIcons {
+            theme: "first".to_owned(),
+            icons: std::collections::BTreeMap::new(),
+        }, ThemeIcons {
+            theme: "second".to_owned(),
+            icons,
+        }];
+        let mut browser = IconBrowser {
+            target: IconTarget::Main,
+            themes: Vec::new(),
+            theme_names: Vec::new(),
+            theme_index: 0,
+            query: String::new(),
+            current: "firefox".to_owned(),
+            hovered: None,
+            loading: true,
+            limit: ICON_PAGE,
+        };
+        apply_browser_themes(&mut browser, themes);
+        assert!(!browser.loading);
+        assert_eq!(browser.theme_index, 1);
+        assert_eq!(browser.theme_names, vec!["first", "second"]);
+    }
 
     #[test]
     fn hidden_apps_move_after_visible_apps() {
@@ -3046,10 +3342,13 @@ mod hidden_group_tests {
         let make_browser = |current: &str, hovered: Option<&str>, query: &str| IconBrowser {
             target: IconTarget::Main,
             themes: vec![theme.clone()],
+            theme_names: vec![theme.theme.clone()],
             theme_index: 0,
             query: query.to_owned(),
             current: current.to_owned(),
             hovered: hovered.map(ToOwned::to_owned),
+            loading: false,
+            limit: ICON_PAGE,
         };
         // Nothing hovered: the opening icon wins.
         assert_eq!(

@@ -40,7 +40,8 @@ You can search entries, open one entry, change its fields, and save your changes
 - **Actions list check** — The editor warns when the `Actions` list and the `[Desktop Action]` groups do not match (a listed name with no group, or a group not in the list), and it will not save until they match. **Add action group** creates a new group and adds it to the list. **Remove this action group** deletes a group and its list name.
 - **Preserved file content** — Comments, localized names, and unknown keys stay in the file.
 - **Icon support** — Theme icons and image paths work. PNG, JPEG, GIF, WebP, TIFF, BMP, ICO, and SVG files are supported. **Browse** opens an icon browser for theme icons. **Choose file** opens a file chooser for PNG and other image files.
-- **Icon preview** — A preview under each Icon field shows the picture for the typed name or path, with a short message if it was not found. **Browse** and **Choose file** each show a large preview of the icon or file under the mouse, with its name and theme or folder path.
+- **Icon preview** — A preview under each Icon field shows the picture for the typed name or path, with a short message if it was not found. **Browse** and **Choose file** each show a large preview of the icon or file under the mouse, with its name and theme or folder path. The icon browser reads icon themes in the background and shows icons in pages, so it opens without a delay.
+- **Keyboard shortcuts** — Use Ctrl+S to save, Ctrl+Z to undo the last save, Ctrl+Y to redo it, Ctrl+R to refresh the list, and other shortcuts without a mouse.
 - **Native look** — The app uses libcosmic, so it follows your desktop theme and accent colors.
 - **Smooth rendering** — Icon handles are cached, so the grid does not reread icon files on every redraw.
 
@@ -70,6 +71,21 @@ You can change:
 The editor follows the freedesktop.org Desktop Entry Specification 1.1 (https://specifications.freedesktop.org/desktop-entry/1.1/). It keeps `Type=Application`, so it does not edit Link or Directory entries.
 
 You can also delete a local file. The app asks you to confirm before it deletes a local file.
+
+## Keyboard shortcuts
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+N | New application |
+| Ctrl+S | Save changes |
+| Ctrl+Shift+S | Save all changes |
+| Ctrl+Z | Undo last save |
+| Ctrl+Y or Ctrl+Shift+Z | Redo last save |
+| Ctrl+R or F5 | Refresh the application list |
+| Ctrl+Shift+R | Revert changes in the open entry |
+| Ctrl+D | Duplicate app |
+| Ctrl+F | Focus the search field |
+| Escape | Close a picker, or cancel a prompt |
 
 ## Install and run
 
