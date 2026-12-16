@@ -235,6 +235,7 @@ pub enum Message {
     HideHiddenApps(bool),
     ShowAbout,
     CloseAbout,
+    CopyPath,
     TextFieldFocused,
     TextFieldBlurred,
     Refresh,
@@ -900,6 +901,14 @@ impl cosmic::Application for AppModel {
             Message::ShowAbout => {
                 self.show_about = true;
                 self.text_fields_focused = 0;
+            }
+            Message::CopyPath => {
+                if let Some(form) = &self.form {
+                    let path = form.path.display().to_string();
+                    self.status = Some(Status::info(format!("Copied the path: {path}")));
+                    return cosmic::iced::clipboard::write::<Message>(path)
+                        .map(cosmic::Action::App);
+                }
             }
             Message::CloseAbout => {
                 self.show_about = false;
@@ -2980,7 +2989,22 @@ impl AppModel {
                     .align_y(Alignment::Center)
                     .width(Length::Fill),
             )
-            .push(widget::text::caption(form.path.display().to_string()))
+            .push(
+                widget::row::with_capacity(2)
+                    .push(
+                        widget::text::caption(form.path.display().to_string())
+                            .width(Length::Fill)
+                            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph),
+                    )
+                    .push(
+                        widget::button::icon(icon::from_name("edit-copy-symbolic"))
+                            .tooltip("Copy the file path")
+                            .on_press(Message::CopyPath),
+                    )
+                    .spacing(space.space_xs)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+            )
             .spacing(2)
             .width(Length::Fill);
 
