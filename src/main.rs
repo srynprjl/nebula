@@ -5,7 +5,7 @@ mod icons;
 fn main() -> cosmic::iced::Result {
     let settings = cosmic::app::Settings::default()
         .exit_on_close(false)
-        .size(app::window_size())
+        .size(app::saved_window_size())
         .size_limits(
             cosmic::iced::Limits::NONE
                 .min_width(860.0)

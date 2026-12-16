@@ -27,6 +27,12 @@ const GROUP_HIDDEN_KEY: &str = "group_hidden_apps";
 const HIDE_HIDDEN_KEY: &str = "hide_hidden_apps";
 const SORT_MODE_KEY: &str = "sort_mode";
 const VIEW_MODE_KEY: &str = "view_mode";
+const WINDOW_WIDTH_KEY: &str = "window_width";
+const WINDOW_HEIGHT_KEY: &str = "window_height";
+const MIN_WINDOW_WIDTH: f32 = 860.0;
+const MIN_WINDOW_HEIGHT: f32 = 600.0;
+const MAX_WINDOW_WIDTH: f32 = 7680.0;
+const MAX_WINDOW_HEIGHT: f32 = 4320.0;
 const SIDEBAR_WIDTH: f32 = 350.0;
 // One fixed size for every grid tile. The sidebar text area is
 // SIDEBAR_WIDTH minus the panel padding (space_m = 16 on each side):
@@ -236,6 +242,8 @@ pub enum Message {
     ShowAbout,
     CloseAbout,
     CopyPath,
+    WindowResized(Size),
+    WindowSizeSettled(Size),
     TextFieldFocused,
     TextFieldBlurred,
     Refresh,
@@ -551,6 +559,9 @@ pub struct AppModel {
     /// Sidebar scroll offset and visible height, for the visible tile rows.
     sidebar_offset: f32,
     sidebar_height: f32,
+    /// Current window size, and the size last written to settings.
+    window_size: Size,
+    saved_window_size: Size,
     /// Saved files that Undo can restore, newest last.
     undo_history: Vec<SaveHistory>,
     /// Saves that Undo moved here. Redo writes them back.
@@ -645,6 +656,7 @@ impl cosmic::Application for AppModel {
             .map(ViewMode::from_index)
             .unwrap_or(ViewMode::Grid);
 
+        let saved_size = saved_window_size();
         let mut app = AppModel {
             core,
             nav,
@@ -679,6 +691,8 @@ impl cosmic::Application for AppModel {
             loading_entries: true,
             sidebar_offset: 0.0,
             sidebar_height: 0.0,
+            window_size: saved_size,
+            saved_window_size: saved_size,
             undo_history: Vec::new(),
             redo_history: Vec::new(),
         };
@@ -737,6 +751,7 @@ impl cosmic::Application for AppModel {
     }
 
     fn on_app_exit(&mut self) -> Option<Self::Message> {
+        self.persist_window_size();
         if self.allow_exit {
             return None;
         }
@@ -772,6 +787,9 @@ impl cosmic::Application for AppModel {
         cosmic::iced::event::listen_with(|event, _status, _id| match event {
             cosmic::iced::Event::Window(window::Event::CloseRequested) => {
                 Some(Message::CloseRequested)
+            }
+            cosmic::iced::Event::Window(window::Event::Resized(size)) => {
+                Some(Message::WindowResized(size))
             }
             cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
@@ -908,6 +926,29 @@ impl cosmic::Application for AppModel {
                     self.status = Some(Status::info(format!("Copied the path: {path}")));
                     return cosmic::iced::clipboard::write::<Message>(path)
                         .map(cosmic::Action::App);
+                }
+            }
+            Message::WindowResized(size) => {
+                if size.width > 0.0 && size.height > 0.0 && size != self.window_size {
+                    self.window_size = size;
+                    // Wait until the size stops changing for a moment,
+                    // then write it to settings once.
+                    return cosmic::Task::perform(
+                        async move {
+                            let (sender, receiver) = cosmic::iced::futures::channel::oneshot::channel();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(600));
+                                let _ = sender.send(size);
+                            });
+                            receiver.await.unwrap_or(size)
+                        },
+                        |size| cosmic::Action::App(Message::WindowSizeSettled(size)),
+                    );
+                }
+            }
+            Message::WindowSizeSettled(size) => {
+                if size == self.window_size {
+                    self.persist_window_size();
                 }
             }
             Message::CloseAbout => {
@@ -1346,6 +1387,22 @@ impl AppModel {
         self.nav.active_data::<Page>().copied().unwrap_or(Page::All)
     }
 
+    /// Write the current window size to the settings store when it changed.
+    fn persist_window_size(&mut self) {
+        if self.window_size == self.saved_window_size {
+            return;
+        }
+        let size = clamp_window_size(self.window_size.width, self.window_size.height);
+        let width = size.width.round() as usize;
+        let height = size.height.round() as usize;
+        if let Some(config) = &self.config {
+            use cosmic::cosmic_config::ConfigSet;
+            let _ = config.set(WINDOW_WIDTH_KEY, width);
+            let _ = config.set(WINDOW_HEIGHT_KEY, height);
+            self.saved_window_size = Size::new(width as f32, height as f32);
+        }
+    }
+
     /// Problems in the open entry: empty fields, a missing program,
     /// or an icon that cannot be found. Icon names use the icon cache.
     fn entry_problems(&self, fields: &EntryFields) -> Vec<String> {
@@ -1581,8 +1638,8 @@ impl AppModel {
     /// The prompt is shown in this window. Cancel keeps the app open.
     fn reopen_window(&mut self) -> Task<cosmic::Action<Message>> {
         let (id, task) = window::open(window::Settings {
-            size: window_size(),
-            min_size: Some(Size::new(860.0, 600.0)),
+            size: self.window_size,
+            min_size: Some(Size::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)),
             exit_on_close_request: false,
             ..window::Settings::default()
         });
@@ -4183,6 +4240,46 @@ pub fn window_size() -> Size {
     Size::new(1180.0, 780.0)
 }
 
+/// Keep a window size inside the allowed range. A bad value falls back
+/// to the default size for that side.
+fn clamp_window_size(width: f32, height: f32) -> Size {
+    let default = window_size();
+    let width = if width.is_finite() && width > 0.0 {
+        width
+    } else {
+        default.width
+    };
+    let height = if height.is_finite() && height > 0.0 {
+        height
+    } else {
+        default.height
+    };
+    Size::new(
+        width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
+        height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
+    )
+}
+
+/// The window size saved from the last run, or the default size.
+pub fn saved_window_size() -> Size {
+    let Some(config) = load_config() else {
+        return window_size();
+    };
+    use cosmic::cosmic_config::ConfigGet;
+    let default = window_size();
+    let width = config
+        .get::<usize>(WINDOW_WIDTH_KEY)
+        .ok()
+        .map(|value| value as f32)
+        .unwrap_or(default.width);
+    let height = config
+        .get::<usize>(WINDOW_HEIGHT_KEY)
+        .ok()
+        .map(|value| value as f32)
+        .unwrap_or(default.height);
+    clamp_window_size(width, height)
+}
+
 /// Sort entries by the chosen mode, then move hidden entries to the end
 /// when grouping is on. Hidden-first sort puts hidden entries first on
 /// purpose, so grouping does not move them in that case.
@@ -4500,6 +4597,20 @@ mod hidden_group_tests {
         assert_eq!(ViewMode::List.columns(), 1);
         assert_eq!(ViewMode::Compact.columns(), 4);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saved_window_sizes_stay_in_range() {
+        assert_eq!(clamp_window_size(1400.0, 900.0), Size::new(1400.0, 900.0));
+        assert_eq!(clamp_window_size(200.0, 100.0), Size::new(860.0, 600.0));
+        assert_eq!(
+            clamp_window_size(99999.0, 99999.0),
+            Size::new(7680.0, 4320.0)
+        );
+        assert_eq!(
+            clamp_window_size(f32::NAN, f32::INFINITY),
+            window_size()
+        );
     }
 
     #[test]
