@@ -286,6 +286,14 @@ pub enum Message {
     Delete,
     ConfirmDelete,
     CancelDelete,
+    ToggleSelecting,
+    ToggleChecked(EntryKey),
+    BulkClear,
+    BulkHide,
+    BulkShow,
+    BulkDelete,
+    ConfirmBulkDelete,
+    CancelBulkDelete,
     GoTo(Page),
     LaunchUrl(String),
 }
@@ -501,6 +509,11 @@ pub struct AppModel {
     allow_exit: bool,
     status: Option<Status>,
     confirm_delete: bool,
+    /// True while clicking a tile checks it instead of opening it.
+    selecting: bool,
+    /// Entries checked for a bulk action.
+    checked: HashSet<EntryKey>,
+    confirm_bulk_delete: bool,
     icon_browser: Option<IconBrowser>,
     icon_files: Option<IconFiles>,
     /// Icon themes read once, so later opens of the browser are quick.
@@ -630,6 +643,9 @@ impl cosmic::Application for AppModel {
             allow_exit: false,
             status: None,
             confirm_delete: false,
+            selecting: false,
+            checked: HashSet::new(),
+            confirm_bulk_delete: false,
             icon_browser: None,
             icon_files: None,
             icon_themes: None,
@@ -1153,8 +1169,13 @@ impl cosmic::Application for AppModel {
                 self.text_fields_focused = 0;
                 if self.icon_browser.take().is_some() || self.icon_files.take().is_some() {
                     // A picker was open and is now closed.
+                } else if self.confirm_bulk_delete {
+                    self.confirm_bulk_delete = false;
                 } else if self.confirm_delete {
                     self.confirm_delete = false;
+                } else if self.selecting {
+                    self.selecting = false;
+                    self.checked.clear();
                 } else if self.confirm_close {
                     self.confirm_close = false;
                     self.close_after_save = false;
@@ -1188,6 +1209,39 @@ impl cosmic::Application for AppModel {
             Message::ConfirmDelete => self.delete_local(),
             Message::CancelDelete => {
                 self.confirm_delete = false;
+            }
+            Message::ToggleSelecting => {
+                self.selecting = !self.selecting;
+                if !self.selecting {
+                    self.checked.clear();
+                    self.confirm_bulk_delete = false;
+                }
+            }
+            Message::ToggleChecked(key) => {
+                if !self.checked.remove(&key) {
+                    self.checked.insert(key);
+                }
+                self.confirm_bulk_delete = false;
+            }
+            Message::BulkClear => {
+                self.checked.clear();
+                self.confirm_bulk_delete = false;
+            }
+            Message::BulkHide => self.set_checked_visible(false),
+            Message::BulkShow => self.set_checked_visible(true),
+            Message::BulkDelete => {
+                let has_local = self.checked.iter().any(|key| {
+                    key.source == Source::Local
+                        && self.entries.iter().any(|entry| entry.key() == *key)
+                });
+                if has_local {
+                    self.confirm_bulk_delete = true;
+                    self.status = None;
+                }
+            }
+            Message::ConfirmBulkDelete => self.delete_checked_local(),
+            Message::CancelBulkDelete => {
+                self.confirm_bulk_delete = false;
             }
             Message::GoTo(page) => return self.switch_page(page),
             Message::LaunchUrl(url) => {
@@ -1245,6 +1299,101 @@ impl AppModel {
         self.form = None;
         self.status = None;
         self.confirm_delete = false;
+        self.selecting = false;
+        self.checked.clear();
+        self.confirm_bulk_delete = false;
+    }
+
+    /// Hide or show every checked entry. Each file is saved on its own.
+    /// One failed file does not stop the others.
+    fn set_checked_visible(&mut self, visible: bool) {
+        let keys: Vec<EntryKey> = self.checked.iter().cloned().collect();
+        let mut changed = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+        for key in &keys {
+            let Some(entry) = self
+                .entries
+                .iter()
+                .find(|entry| entry.key() == *key)
+                .cloned()
+            else {
+                continue;
+            };
+            if entry.fields.visible() == visible {
+                continue;
+            }
+            let mut form = Form::from_entry(&entry);
+            form.fields.set_visible(visible);
+            match self.save_form_quiet(&form, false) {
+                Ok(()) => {
+                    self.drafts.remove(key);
+                    changed += 1;
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+        self.reload_entries();
+        if let Some(selected) = self.selected.clone() {
+            self.load_entry(selected);
+        }
+        self.checked.clear();
+        self.confirm_bulk_delete = false;
+        let verb = if visible { "Showed" } else { "Hid" };
+        let noun = if changed == 1 { "app" } else { "apps" };
+        if errors.is_empty() {
+            self.status = Some(Status::success(format!("{verb} {changed} {noun}.")));
+        } else {
+            self.status = Some(Status::error(format!(
+                "{verb} {changed} {noun}. Some were not saved: {}",
+                errors.join(" ")
+            )));
+        }
+    }
+
+    /// Delete every checked local file. System files are not touched.
+    fn delete_checked_local(&mut self) {
+        let keys: Vec<EntryKey> = self.checked.iter().cloned().collect();
+        let mut deleted = 0usize;
+        let mut errors: Vec<String> = Vec::new();
+        for key in &keys {
+            if key.source != Source::Local {
+                continue;
+            }
+            let Some(entry) = self.entries.iter().find(|entry| entry.key() == *key) else {
+                continue;
+            };
+            match fs::remove_file(&entry.path) {
+                Ok(()) => {
+                    self.drafts.remove(key);
+                    if self.selected.as_ref() == Some(key) {
+                        self.selected = None;
+                        self.form = None;
+                    }
+                    deleted += 1;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.drafts.remove(key);
+                }
+                Err(error) => errors.push(format!("{}: {error}", entry.path.display())),
+            }
+        }
+        self.reload_entries();
+        if let Some(selected) = self.selected.clone() {
+            self.load_entry(selected);
+        }
+        self.checked.clear();
+        self.confirm_bulk_delete = false;
+        let noun = if deleted == 1 { "file" } else { "files" };
+        if errors.is_empty() {
+            self.status = Some(Status::success(format!(
+                "Deleted {deleted} local {noun}."
+            )));
+        } else {
+            self.status = Some(Status::error(format!(
+                "Deleted {deleted} local {noun}. Some were not deleted: {}",
+                errors.join(" ")
+            )));
+        }
     }
 
     fn has_unsaved(&self) -> bool {
@@ -2304,11 +2453,15 @@ impl AppModel {
         let new_button = widget::button::standard("New")
             .on_press(Message::NewApp)
             .tooltip("Create a new local application");
+        let select_button = widget::button::text(if self.selecting { "Done" } else { "Select" })
+            .on_press(Message::ToggleSelecting)
+            .tooltip("Check apps to hide, show, or delete them together");
 
-        let count_row = widget::row::with_capacity(4)
+        let count_row = widget::row::with_capacity(5)
             .push(widget::text::caption(count_text))
             .push(widget::space::horizontal())
             .push(new_button)
+            .push(select_button)
             .push(refresh_button)
             .spacing(space.space_xs)
             .align_y(Alignment::Center)
@@ -2374,10 +2527,17 @@ impl AppModel {
                         .unwrap_or_else(|| entry.fields.visible())
                 };
                 let dirty = self.draft_dirty_entry(entry);
+                let checked = self.checked.contains(&entry.key());
                 let tile = match mode {
-                    ViewMode::Grid => grid_tile(entry, selected, kind, visible, dirty),
-                    ViewMode::Compact => compact_tile(entry, selected, kind, visible, dirty),
-                    ViewMode::List => list_row(entry, selected, kind, visible, dirty),
+                    ViewMode::Grid => {
+                        grid_tile(entry, selected, kind, visible, dirty, checked, self.selecting)
+                    }
+                    ViewMode::Compact => {
+                        compact_tile(entry, selected, kind, visible, dirty, checked, self.selecting)
+                    }
+                    ViewMode::List => {
+                        list_row(entry, selected, kind, visible, dirty, checked, self.selecting)
+                    }
                 };
                 row = row.push(tile);
             }
@@ -2459,7 +2619,71 @@ impl AppModel {
                 .into()
         };
         let unsaved = self.unsaved_count();
-        let drafts_row = if unsaved > 0 {
+        let bulk_row: Element<'_, Message> = if self.selecting {
+            let count = self.checked.len();
+            let local_checked = self
+                .checked
+                .iter()
+                .filter(|key| {
+                    key.source == Source::Local
+                        && self.entries.iter().any(|entry| entry.key() == **key)
+                })
+                .count();
+            let mut bar = widget::column::with_capacity(2)
+                .push(
+                    widget::row::with_capacity(3)
+                        .push(widget::text::caption(format!("{count} selected")))
+                        .push(widget::space::horizontal())
+                        .push(widget::button::text("Clear").on_press(Message::BulkClear))
+                        .spacing(space.space_xs)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                )
+                .push(
+                    widget::row::with_capacity(3)
+                        .push(
+                            widget::button::text("Hide")
+                                .on_press_maybe((count > 0).then_some(Message::BulkHide)),
+                        )
+                        .push(
+                            widget::button::text("Show")
+                                .on_press_maybe((count > 0).then_some(Message::BulkShow)),
+                        )
+                        .push(
+                            widget::button::text("Delete local")
+                                .on_press_maybe((local_checked > 0).then_some(Message::BulkDelete)),
+                        )
+                        .spacing(space.space_xs)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                )
+                .spacing(space.space_xxs)
+                .width(Length::Fill);
+            if self.confirm_bulk_delete {
+                let noun = if local_checked == 1 { "file" } else { "files" };
+                bar = bar.push(
+                    widget::row::with_capacity(3)
+                        .push(
+                            widget::text::caption(format!(
+                                "Delete {local_checked} local {noun}? This removes only local files."
+                            ))
+                            .width(Length::Fill),
+                        )
+                        .push(
+                            widget::button::destructive("Delete")
+                                .on_press(Message::ConfirmBulkDelete),
+                        )
+                        .push(
+                            widget::button::standard("Cancel")
+                                .on_press(Message::CancelBulkDelete),
+                        )
+                        .spacing(space.space_xs)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                );
+            }
+            bar.into()
+        } else if unsaved > 0 {
             let label = format!(
                 "{} unsaved change{}",
                 unsaved,
@@ -2475,15 +2699,16 @@ impl AppModel {
                 .spacing(space.space_xs)
                 .align_y(Alignment::Center)
                 .width(Length::Fill)
+                .into()
         } else {
-            widget::row::with_capacity(0).width(Length::Fill)
+            widget::row::with_capacity(0).width(Length::Fill).into()
         };
 
         let sidebar = widget::column::with_capacity(8)
             .push(widget::text::title3(page.title()))
             .push(search)
             .push(count_row)
-            .push(drafts_row)
+            .push(bulk_row)
             .push(list_area)
             .spacing(space.space_s)
             .width(Length::Fill)
@@ -3329,18 +3554,27 @@ fn badge_icon(name: &'static str, label: &'static str, size: u16) -> Element<'st
     .into()
 }
 
-/// The badge row for one list tile: source kind, then hidden and unsaved.
+/// The badge row for one list tile: source kind, then checked, hidden,
+/// and unsaved.
 fn tile_badges(
     kind: SourceKind,
     visible: bool,
     dirty: bool,
+    checked: bool,
     icon_size: u16,
     centered: bool,
 ) -> Element<'static, Message> {
-    let mut badges = widget::row::with_capacity(3)
+    let mut badges = widget::row::with_capacity(4)
         .push(kind.badge(icon_size))
         .spacing(4)
         .align_y(Alignment::Center);
+    if checked {
+        badges = badges.push(badge_icon(
+            "object-select-symbolic",
+            "Checked for a group action",
+            icon_size,
+        ));
+    }
     if !visible {
         badges = badges.push(badge_icon("view-hidden-symbolic", "Hidden app", icon_size));
     }
@@ -3357,13 +3591,25 @@ fn tile_badges(
     }
 }
 
+/// The message a tile click sends: check it in select mode, else open it.
+fn tile_press(entry: &DesktopEntry, selecting: bool) -> Message {
+    if selecting {
+        Message::ToggleChecked(entry.key())
+    } else {
+        Message::Select(entry.key())
+    }
+}
+
 /// The 3-column grid tile.
+#[allow(clippy::too_many_arguments)]
 fn grid_tile<'a>(
     entry: &'a DesktopEntry,
     selected: bool,
     kind: SourceKind,
     visible: bool,
     dirty: bool,
+    checked: bool,
+    selecting: bool,
 ) -> Element<'a, Message> {
     let space = cosmic::theme::spacing();
     let cell = widget::column::with_capacity(3)
@@ -3379,14 +3625,14 @@ fn grid_tile<'a>(
                     cosmic::iced::advanced::text::EllipsizeHeightLimit::Lines(2),
                 )),
         )
-        .push(tile_badges(kind, visible, dirty, 12, true))
+        .push(tile_badges(kind, visible, dirty, checked, 12, true))
         .spacing(4)
         .align_x(Horizontal::Center)
         .width(Length::Fill)
         .height(Length::Fixed(TILE_HEIGHT));
     let button = widget::button::custom(cell)
-        .on_press(Message::Select(entry.key()))
-        .selected(selected)
+        .on_press(tile_press(entry, selecting))
+        .selected(selected || checked)
         .padding(space.space_xs)
         .width(Length::Fixed(TILE_WIDTH))
         .height(Length::Fixed(TILE_HEIGHT + 16.0));
@@ -3399,12 +3645,15 @@ fn grid_tile<'a>(
 }
 
 /// The 4-column compact grid tile.
+#[allow(clippy::too_many_arguments)]
 fn compact_tile<'a>(
     entry: &'a DesktopEntry,
     selected: bool,
     kind: SourceKind,
     visible: bool,
     dirty: bool,
+    checked: bool,
+    selecting: bool,
 ) -> Element<'a, Message> {
     let cell = widget::column::with_capacity(3)
         .push(app_icon(&entry.fields.icon, 28))
@@ -3419,14 +3668,14 @@ fn compact_tile<'a>(
                     cosmic::iced::advanced::text::EllipsizeHeightLimit::Lines(1),
                 )),
         )
-        .push(tile_badges(kind, visible, dirty, 10, true))
+        .push(tile_badges(kind, visible, dirty, checked, 10, true))
         .spacing(2)
         .align_x(Horizontal::Center)
         .width(Length::Fill)
         .height(Length::Fixed(COMPACT_TILE_HEIGHT));
     let button = widget::button::custom(cell)
-        .on_press(Message::Select(entry.key()))
-        .selected(selected)
+        .on_press(tile_press(entry, selecting))
+        .selected(selected || checked)
         .padding(4)
         .width(Length::Fixed(COMPACT_TILE_WIDTH))
         .height(Length::Fixed(COMPACT_ROW_HEIGHT));
@@ -3439,12 +3688,15 @@ fn compact_tile<'a>(
 }
 
 /// One full-width row for the list view.
+#[allow(clippy::too_many_arguments)]
 fn list_row<'a>(
     entry: &'a DesktopEntry,
     selected: bool,
     kind: SourceKind,
     visible: bool,
     dirty: bool,
+    checked: bool,
+    selecting: bool,
 ) -> Element<'a, Message> {
     let space = cosmic::theme::spacing();
     let row = widget::row::with_capacity(3)
@@ -3457,13 +3709,13 @@ fn list_row<'a>(
                     cosmic::iced::advanced::text::EllipsizeHeightLimit::Lines(1),
                 )),
         )
-        .push(tile_badges(kind, visible, dirty, 12, false))
+        .push(tile_badges(kind, visible, dirty, checked, 12, false))
         .spacing(space.space_xs)
         .align_y(Alignment::Center)
         .width(Length::Fill);
     widget::button::custom(row)
-        .on_press(Message::Select(entry.key()))
-        .selected(selected)
+        .on_press(tile_press(entry, selecting))
+        .selected(selected || checked)
         .padding([6, 8])
         .width(Length::Fill)
         .height(Length::Fixed(LIST_ROW_HEIGHT))
