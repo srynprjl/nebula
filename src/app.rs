@@ -26,6 +26,7 @@ const CONFIG_VERSION: u64 = 1;
 const GROUP_HIDDEN_KEY: &str = "group_hidden_apps";
 const HIDE_HIDDEN_KEY: &str = "hide_hidden_apps";
 const SORT_MODE_KEY: &str = "sort_mode";
+const VIEW_MODE_KEY: &str = "view_mode";
 const SIDEBAR_WIDTH: f32 = 350.0;
 // One fixed size for every grid tile. The sidebar text area is
 // SIDEBAR_WIDTH minus the panel padding (space_m = 16 on each side):
@@ -33,11 +34,20 @@ const SIDEBAR_WIDTH: f32 = 350.0;
 // A fixed width stops a long name from stretching its tile.
 const GRID_COLUMNS: usize = 3;
 const TILE_WIDTH: f32 = 100.0;
-// Icon 42 + name 2 lines * 17 + badges 12 + spacing 3 * 2 = 104.
-// The button adds its own padding, so the total tile height is
-// TILE_HEIGHT + 2 * space_xs (8) = 120. A fixed height stops a
-// one-line name from making a shorter tile than a two-line name.
+// Icon 48 + spacing 4 + name 2 lines * 17 + spacing 4 + badges 12 = 102,
+// inside a fixed content height of 104. The button adds its own padding,
+// so the total tile height is TILE_HEIGHT + 16 = 120. A fixed height
+// stops a one-line name from making a shorter tile than a two-line name.
 const TILE_HEIGHT: f32 = 104.0;
+// Compact grid: 4 tiles plus 3 gaps of 8 fit the 318px text area:
+// 4 * 72 + 3 * 8 = 312. Icon 28 + name 16 + badges 12 + spacing = 60
+// fits inside the 70px row height with 4px padding.
+const COMPACT_GRID_COLUMNS: usize = 4;
+const COMPACT_TILE_WIDTH: f32 = 72.0;
+const COMPACT_TILE_HEIGHT: f32 = 60.0;
+const COMPACT_ROW_HEIGHT: f32 = 70.0;
+// One row per app in the list view.
+const LIST_ROW_HEIGHT: f32 = 40.0;
 const FALLBACK_APP_ICON: &str = "application-x-executable-symbolic";
 /// Widget id of the sidebar search field, for the Ctrl+F shortcut.
 const SEARCH_INPUT_ID: &str = "app-search";
@@ -120,6 +130,44 @@ fn backup_target(backup: &Path) -> Option<PathBuf> {
     Some(backup.with_file_name(name))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    Grid,
+    Compact,
+    List,
+}
+
+impl ViewMode {
+    const ALL: [Self; 3] = [Self::Grid, Self::Compact, Self::List];
+
+    const ALL_LABELS: [&'static str; 3] = ["Grid (3 columns)", "Compact grid (4 columns)", "List"];
+
+    fn from_index(index: usize) -> Self {
+        Self::ALL.get(index).copied().unwrap_or(Self::Grid)
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|mode| *mode == self).unwrap_or(0)
+    }
+
+    fn columns(self) -> usize {
+        match self {
+            Self::Grid => GRID_COLUMNS,
+            Self::Compact => COMPACT_GRID_COLUMNS,
+            Self::List => 1,
+        }
+    }
+
+    /// Height of one row, without the gap between rows.
+    fn row_height(self) -> f32 {
+        match self {
+            Self::Grid => TILE_HEIGHT + 16.0,
+            Self::Compact => COMPACT_ROW_HEIGHT,
+            Self::List => LIST_ROW_HEIGHT,
+        }
+    }
+}
+
 impl SortMode {
     const ALL: [Self; 7] = [
         Self::NameAsc,
@@ -179,6 +227,7 @@ pub enum Message {
     Search(String),
     ClearSearch,
     SortBy(usize),
+    ViewModeSelected(usize),
     GroupHiddenApps(bool),
     HideHiddenApps(bool),
     ShowAbout,
@@ -443,6 +492,7 @@ pub struct AppModel {
     /// Settings store for the saved choices. None if it cannot be opened.
     config: Option<cosmic::cosmic_config::Config>,
     sort_mode: SortMode,
+    view_mode: ViewMode,
     /// Edit drafts kept when the user switches away. Empty after a save.
     drafts: HashMap<EntryKey, Form>,
     confirm_close: bool,
@@ -546,6 +596,15 @@ impl cosmic::Application for AppModel {
             .map(SortMode::from_index)
             .unwrap_or(SortMode::NameAsc);
 
+        let view_mode = config
+            .as_ref()
+            .and_then(|config| {
+                use cosmic::cosmic_config::ConfigGet;
+                config.get::<usize>(VIEW_MODE_KEY).ok()
+            })
+            .map(ViewMode::from_index)
+            .unwrap_or(ViewMode::Grid);
+
         let mut app = AppModel {
             core,
             nav,
@@ -564,6 +623,7 @@ impl cosmic::Application for AppModel {
             settings_from: None,
             config,
             sort_mode,
+            view_mode,
             drafts: HashMap::new(),
             confirm_close: false,
             close_after_save: false,
@@ -772,6 +832,13 @@ impl cosmic::Application for AppModel {
                 if let Some(config) = &self.config {
                     use cosmic::cosmic_config::ConfigSet;
                     let _ = config.set(SORT_MODE_KEY, self.sort_mode.index());
+                }
+            }
+            Message::ViewModeSelected(index) => {
+                self.view_mode = ViewMode::from_index(index);
+                if let Some(config) = &self.config {
+                    use cosmic::cosmic_config::ConfigSet;
+                    let _ = config.set(VIEW_MODE_KEY, self.view_mode.index());
                 }
             }
             Message::GroupHiddenApps(group) => {
@@ -2105,6 +2172,22 @@ impl AppModel {
             .iter()
             .filter(|entry| !entry.fields.visible())
             .count();
+        let view_section = widget::settings::section::<Message>()
+            .title("View")
+            .add(
+                widget::settings::item::builder("Application view")
+                    .description(
+                        "Grid shows 3 columns of large tiles. Compact grid shows 4 columns of small tiles. List shows one app on each line. The choice is saved between launches.",
+                    )
+                    .control(
+                        widget::dropdown::dropdown(
+                            &ViewMode::ALL_LABELS[..],
+                            Some(self.view_mode.index()),
+                            Message::ViewModeSelected,
+                        )
+                        .width(Length::Fixed(200.0)),
+                    ),
+            );
         let hidden_section = widget::settings::section::<Message>()
             .title("Hidden apps")
             .add(
@@ -2148,11 +2231,12 @@ impl AppModel {
             hidden_count,
             if hidden_count == 1 { "app" } else { "apps" }
         ));
-        let content = widget::column::with_capacity(4)
+        let content = widget::column::with_capacity(5)
             .push(widget::text::title2("Settings"))
+            .push(view_section)
+            .push(sort_section)
             .push(hidden_section)
             .push(count)
-            .push(sort_section)
             .spacing(space.space_s)
             .width(Length::Fixed(720.0));
 
@@ -2224,22 +2308,16 @@ impl AppModel {
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
-        // The sidebar is a fixed 350px wide panel. Build plain rows of
-        // fixed-width cells instead of the grid widget: the grid widget
-        // sizes its columns from the widest cell, so long names made the
-        // whole grid wider than the panel.
-        // The sidebar is a fixed 350px wide panel. Each tile has one
-        // fixed size (TILE_WIDTH x TILE_HEIGHT), so every tile is the
-        // same size. Long names wrap to at most two lines and then cut
-        // off with an ellipsis. Each row pads itself to GRID_COLUMNS
-        // cells so a partial last row keeps the same column positions.
-        // Only the visible rows are built. Spacers keep the full scroll
-        // height, so a long list does not make hundreds of tiles or load
-        // hundreds of icons at once.
-        let row_height = TILE_HEIGHT + 16.0;
+        // The sidebar is a fixed 350px wide panel. Only the visible rows
+        // are built. Spacers keep the full scroll height, so a long list
+        // does not make hundreds of tiles or load hundreds of icons at
+        // once. The chosen view mode sets the columns and row sizes.
+        let mode = self.view_mode;
+        let columns = mode.columns();
+        let row_height = mode.row_height();
         let gap = space.space_xs as f32;
         let pitch = row_height + gap;
-        let total_rows = entries.len().div_ceil(GRID_COLUMNS);
+        let total_rows = entries.len().div_ceil(columns);
         let view_height = if self.sidebar_height > 0.0 {
             self.sidebar_height
         } else {
@@ -2261,10 +2339,10 @@ impl AppModel {
         }
 
         for row_index in first_row..last_row {
-            let start = row_index * GRID_COLUMNS;
-            let end = (start + GRID_COLUMNS).min(entries.len());
+            let start = row_index * columns;
+            let end = (start + columns).min(entries.len());
             let chunk = &entries[start..end];
-            let mut row = widget::row::with_capacity(GRID_COLUMNS)
+            let mut row = widget::row::with_capacity(columns)
                 .spacing(space.space_xs)
                 .width(Length::Fill);
 
@@ -2273,14 +2351,6 @@ impl AppModel {
                     key.source == entry.source && key.file_name == entry.file_name
                 });
                 let kind = source_kind(entry, &system_ids, &local_ids);
-
-                // Small badges under the icon. The word stays away, but
-                // a tooltip still tells you what the symbol means.
-                let mut badges = widget::row::with_capacity(3)
-                    .push(kind.badge(12))
-                    .spacing(4)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill);
                 // Use the open draft fields when there is one. The tile
                 // must show a Hide click at once, before the user saves.
                 let visible = if selected {
@@ -2297,47 +2367,28 @@ impl AppModel {
                         .map(|(_, draft)| draft.fields.visible())
                         .unwrap_or_else(|| entry.fields.visible())
                 };
-                if !visible {
-                    badges = badges.push(badge_icon("view-hidden-symbolic", "Hidden app"));
-                }
-                if self.draft_dirty_entry(entry) {
-                    badges = badges.push(badge_icon("emblem-ok-symbolic", "Unsaved changes"));
-                }
-
-                let cell = widget::column::with_capacity(3)
-                    .push(app_icon(&entry.fields.icon, 42))
-                    .push(
-                        widget::text::caption(entry.display_name())
-                            .width(Length::Fill)
-                            .height(Length::Fixed(34.0))
-                            .align_x(Horizontal::Center)
-                            .align_y(Vertical::Top)
-                            // Off: the name wraps. On: extra lines cut off.
-                            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
-                            .ellipsize(cosmic::iced::widget::text::Ellipsize::End(
-                                cosmic::iced::advanced::text::EllipsizeHeightLimit::Lines(2),
-                            )),
-                    )
-                    .push(badges)
-                    .spacing(2)
-                    .align_x(Horizontal::Center)
-                    .width(Length::Fill)
-                    .height(Length::Fixed(TILE_HEIGHT));
-                let tile = widget::button::custom(cell)
-                    .on_press(Message::Select(entry.key()))
-                    .selected(selected)
-                    .padding(space.space_xs)
-                    .width(Length::Fixed(TILE_WIDTH))
-                    .height(Length::Fixed(TILE_HEIGHT + 16.0));
+                let dirty = self.draft_dirty_entry(entry);
+                let tile = match mode {
+                    ViewMode::Grid => grid_tile(entry, selected, kind, visible, dirty),
+                    ViewMode::Compact => compact_tile(entry, selected, kind, visible, dirty),
+                    ViewMode::List => list_row(entry, selected, kind, visible, dirty),
+                };
                 row = row.push(tile);
             }
 
-            for _ in chunk.len()..GRID_COLUMNS {
-                row = row.push(
-                    widget::space::horizontal()
-                        .width(Length::Fixed(TILE_WIDTH))
-                        .height(Length::Fixed(TILE_HEIGHT + 16.0)),
-                );
+            if columns > 1 {
+                let tile_width = if mode == ViewMode::Compact {
+                    COMPACT_TILE_WIDTH
+                } else {
+                    TILE_WIDTH
+                };
+                for _ in chunk.len()..columns {
+                    row = row.push(
+                        widget::space::horizontal()
+                            .width(Length::Fixed(tile_width))
+                            .height(Length::Fixed(row_height)),
+                    );
+                }
             }
 
             grid = grid.push(row);
@@ -3234,13 +3285,154 @@ impl SourceKind {
 }
 
 /// Small symbol with a word as a tooltip.
-fn badge_icon(name: &'static str, label: &'static str) -> Element<'static, Message> {
+fn badge_icon(name: &'static str, label: &'static str, size: u16) -> Element<'static, Message> {
     widget::tooltip(
-        widget::icon::from_name(name).size(12),
+        widget::icon::from_name(name).size(size),
         widget::text::caption(label),
         widget::tooltip::Position::Top,
     )
     .into()
+}
+
+/// The badge row for one list tile: source kind, then hidden and unsaved.
+fn tile_badges(
+    kind: SourceKind,
+    visible: bool,
+    dirty: bool,
+    icon_size: u16,
+    centered: bool,
+) -> Element<'static, Message> {
+    let mut badges = widget::row::with_capacity(3)
+        .push(kind.badge(icon_size))
+        .spacing(4)
+        .align_y(Alignment::Center);
+    if !visible {
+        badges = badges.push(badge_icon("view-hidden-symbolic", "Hidden app", icon_size));
+    }
+    if dirty {
+        badges = badges.push(badge_icon("emblem-ok-symbolic", "Unsaved changes", icon_size));
+    }
+    if centered {
+        widget::container(badges.width(Length::Fill))
+            .width(Length::Fill)
+            .align_x(Horizontal::Center)
+            .into()
+    } else {
+        badges.into()
+    }
+}
+
+/// The 3-column grid tile.
+fn grid_tile<'a>(
+    entry: &'a DesktopEntry,
+    selected: bool,
+    kind: SourceKind,
+    visible: bool,
+    dirty: bool,
+) -> Element<'a, Message> {
+    let space = cosmic::theme::spacing();
+    let cell = widget::column::with_capacity(3)
+        .push(app_icon(&entry.fields.icon, 48))
+        .push(
+            widget::text::caption(entry.display_name())
+                .width(Length::Fill)
+                .height(Length::Fixed(34.0))
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Top)
+                .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                .ellipsize(cosmic::iced::widget::text::Ellipsize::End(
+                    cosmic::iced::advanced::text::EllipsizeHeightLimit::Lines(2),
+                )),
+        )
+        .push(tile_badges(kind, visible, dirty, 12, true))
+        .spacing(4)
+        .align_x(Horizontal::Center)
+        .width(Length::Fill)
+        .height(Length::Fixed(TILE_HEIGHT));
+    let button = widget::button::custom(cell)
+        .on_press(Message::Select(entry.key()))
+        .selected(selected)
+        .padding(space.space_xs)
+        .width(Length::Fixed(TILE_WIDTH))
+        .height(Length::Fixed(TILE_HEIGHT + 16.0));
+    widget::tooltip(
+        button,
+        widget::text::caption(format!("{} ({})", entry.display_name(), entry.file_name)),
+        widget::tooltip::Position::Top,
+    )
+    .into()
+}
+
+/// The 4-column compact grid tile.
+fn compact_tile<'a>(
+    entry: &'a DesktopEntry,
+    selected: bool,
+    kind: SourceKind,
+    visible: bool,
+    dirty: bool,
+) -> Element<'a, Message> {
+    let cell = widget::column::with_capacity(3)
+        .push(app_icon(&entry.fields.icon, 28))
+        .push(
+            widget::text::caption(entry.display_name())
+                .width(Length::Fill)
+                .height(Length::Fixed(16.0))
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Top)
+                .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                .ellipsize(cosmic::iced::widget::text::Ellipsize::End(
+                    cosmic::iced::advanced::text::EllipsizeHeightLimit::Lines(1),
+                )),
+        )
+        .push(tile_badges(kind, visible, dirty, 10, true))
+        .spacing(2)
+        .align_x(Horizontal::Center)
+        .width(Length::Fill)
+        .height(Length::Fixed(COMPACT_TILE_HEIGHT));
+    let button = widget::button::custom(cell)
+        .on_press(Message::Select(entry.key()))
+        .selected(selected)
+        .padding(4)
+        .width(Length::Fixed(COMPACT_TILE_WIDTH))
+        .height(Length::Fixed(COMPACT_ROW_HEIGHT));
+    widget::tooltip(
+        button,
+        widget::text::caption(format!("{} ({})", entry.display_name(), entry.file_name)),
+        widget::tooltip::Position::Top,
+    )
+    .into()
+}
+
+/// One full-width row for the list view.
+fn list_row<'a>(
+    entry: &'a DesktopEntry,
+    selected: bool,
+    kind: SourceKind,
+    visible: bool,
+    dirty: bool,
+) -> Element<'a, Message> {
+    let space = cosmic::theme::spacing();
+    let row = widget::row::with_capacity(3)
+        .push(app_icon(&entry.fields.icon, 24))
+        .push(
+            widget::text::body(entry.display_name())
+                .width(Length::Fill)
+                .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                .ellipsize(cosmic::iced::widget::text::Ellipsize::End(
+                    cosmic::iced::advanced::text::EllipsizeHeightLimit::Lines(1),
+                )),
+        )
+        .push(tile_badges(kind, visible, dirty, 12, false))
+        .spacing(space.space_xs)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+    widget::button::custom(row)
+        .on_press(Message::Select(entry.key()))
+        .selected(selected)
+        .padding([6, 8])
+        .width(Length::Fill)
+        .height(Length::Fixed(LIST_ROW_HEIGHT))
+        .into()
 }
 
 /// Work out the kind of file behind an entry.
@@ -3627,6 +3819,39 @@ mod hidden_group_tests {
         }
         // An unknown saved index falls back to the default.
         assert_eq!(SortMode::from_index(usize::MAX), SortMode::NameAsc);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn view_choice_defaults_to_grid_and_round_trips() {
+        use cosmic::cosmic_config::{Config, ConfigGet, ConfigSet};
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("nebula-view-test-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = Config::with_custom_path(APP_ID, CONFIG_VERSION, root.clone()).unwrap();
+
+        let missing = config.get::<usize>(VIEW_MODE_KEY);
+        assert!(missing.is_err());
+        let default = missing
+            .map(ViewMode::from_index)
+            .unwrap_or(ViewMode::Grid);
+        assert_eq!(default, ViewMode::Grid);
+
+        for mode in ViewMode::ALL {
+            config.set(VIEW_MODE_KEY, mode.index()).unwrap();
+            let saved = Config::with_custom_path(APP_ID, CONFIG_VERSION, root.clone())
+                .unwrap()
+                .get::<usize>(VIEW_MODE_KEY)
+                .unwrap();
+            assert_eq!(ViewMode::from_index(saved), mode);
+        }
+        assert_eq!(ViewMode::from_index(usize::MAX), ViewMode::Grid);
+        assert_eq!(ViewMode::List.columns(), 1);
+        assert_eq!(ViewMode::Compact.columns(), 4);
         let _ = std::fs::remove_dir_all(&root);
     }
 

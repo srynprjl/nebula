@@ -32,7 +32,7 @@ You can search entries, open one entry, change its fields, and save your changes
 
 ## Features
 
-- **Grid view** — Browse applications as large icon tiles.
+- **Grid and list views** — Change the app list in **Settings → Application view**. **Grid** shows 3 columns of large tiles with a bigger icon and centered badges. **Compact grid** fits 4 columns of small tiles. **List** shows one app on each line with its icon, name, and badges. The choice is saved between launches.
 - **Fast search** — Find entries by name, ID, command, icon, categories, or keywords.
 - **System and local views** — See system files, local files, and local overrides clearly.
 - **Settings tab** — Open **Settings** in the side bar. **Hidden apps last** moves hidden apps to the end of the list. **Hide hidden apps** removes hidden apps from the list until you turn it off. **Sort applications** picks the list order. All choices are saved between launches. **About** is in the top bar.
