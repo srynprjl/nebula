@@ -2127,15 +2127,32 @@ impl AppModel {
                             .on_toggle(Message::HideHiddenApps),
                     ),
             );
+        let sort_section = widget::settings::section::<Message>()
+            .title("Sorting")
+            .add(
+                widget::settings::item::builder("Sort applications")
+                    .description(
+                        "Choose the order of apps in the list. The choice is saved between launches.",
+                    )
+                    .control(
+                        widget::dropdown::dropdown(
+                            &SortMode::ALL_LABELS[..],
+                            Some(self.sort_mode.index()),
+                            Message::SortBy,
+                        )
+                        .width(Length::Fixed(200.0)),
+                    ),
+            );
         let count = widget::text::caption(format!(
             "{} hidden {} right now.",
             hidden_count,
             if hidden_count == 1 { "app" } else { "apps" }
         ));
-        let content = widget::column::with_capacity(3)
+        let content = widget::column::with_capacity(4)
             .push(widget::text::title2("Settings"))
             .push(hidden_section)
             .push(count)
+            .push(sort_section)
             .spacing(space.space_s)
             .width(Length::Fixed(720.0));
 
@@ -2182,19 +2199,6 @@ impl AppModel {
             .on_input(Message::Search).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred)
             .on_clear(Message::ClearSearch);
 
-        let sort_row = widget::row::with_capacity(3)
-            .push(widget::text::caption("Sort"))
-            .push(widget::space::horizontal())
-            .push(
-                widget::dropdown::dropdown(
-                    &SortMode::ALL_LABELS[..],
-                    Some(self.sort_mode.index()),
-                    Message::SortBy,
-                )
-                .width(Length::Fixed(150.0)),
-            )
-            .align_y(Alignment::Center)
-            .width(Length::Fill);
         let count_text = if self.loading_entries {
             "Reading applications…".to_owned()
         } else if self.query.trim().is_empty() {
@@ -2422,7 +2426,6 @@ impl AppModel {
             .push(widget::text::title3(page.title()))
             .push(search)
             .push(count_row)
-            .push(sort_row)
             .push(drafts_row)
             .push(list_area)
             .spacing(space.space_s)
