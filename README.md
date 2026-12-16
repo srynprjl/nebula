@@ -146,6 +146,8 @@ install -Dm644 resources/dev.sysnefo.Nebula.svg \
 
 A local file with the same file name takes precedence over a system file.
 
+After a save or delete, Nebula runs `update-desktop-database` on the folder so menus see the change at once. If the tool is not installed, the status line says so. The file is still saved.
+
 ## Development
 
 ```bash

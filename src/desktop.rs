@@ -1024,6 +1024,34 @@ fn encode_string(value: &str) -> String {
     encoded
 }
 
+/// Run `update-desktop-database` for one applications folder so menus
+/// see saved changes at once. Returns `None` on success. Returns a short
+/// note when the tool is missing or fails. The menu cache is not needed
+/// for the save itself, so the caller does not treat a note as an error.
+pub fn update_desktop_database(dir: &Path) -> Option<String> {
+    if !dir.is_dir() {
+        return None;
+    }
+    match std::process::Command::new("update-desktop-database")
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => None,
+        Ok(_) => Some(format!(
+            "Could not update the menu database in {}.",
+            dir.display()
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(
+            "update-desktop-database was not found, so the menu cache was not updated."
+                .to_owned(),
+        ),
+        Err(error) => Some(format!("Could not run update-desktop-database: {error}")),
+    }
+}
+
 /// Check whether this process can open an existing file for writing.
 pub fn is_writable(path: &Path) -> bool {
     fs::OpenOptions::new().write(true).open(path).is_ok()
@@ -1513,6 +1541,11 @@ mod tests {
         assert_eq!(localized_base("Name[de]"), Some("Name"));
         assert_eq!(localized_base("Name[]"), None);
         assert_eq!(localized_base("Name"), None);
+    }
+
+    #[test]
+    fn missing_folder_skips_the_menu_database_step() {
+        assert!(update_desktop_database(Path::new("/no/such/folder")).is_none());
     }
 
     #[test]

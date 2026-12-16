@@ -1426,6 +1426,7 @@ impl AppModel {
         let keys: Vec<EntryKey> = self.checked.iter().cloned().collect();
         let mut changed = 0usize;
         let mut errors: Vec<String> = Vec::new();
+        let mut saved_paths: Vec<PathBuf> = Vec::new();
         for key in &keys {
             let Some(entry) = self
                 .entries
@@ -1441,7 +1442,8 @@ impl AppModel {
             let mut form = Form::from_entry(&entry);
             form.fields.set_visible(visible);
             match self.save_form_quiet(&form, false) {
-                Ok(()) => {
+                Ok(path) => {
+                    saved_paths.push(path);
                     self.drafts.remove(key);
                     changed += 1;
                 }
@@ -1464,6 +1466,7 @@ impl AppModel {
                 errors.join(" ")
             )));
         }
+        self.refresh_menu_cache(&saved_paths);
     }
 
     /// Delete every checked local file. System files are not touched.
@@ -1471,6 +1474,7 @@ impl AppModel {
         let keys: Vec<EntryKey> = self.checked.iter().cloned().collect();
         let mut deleted = 0usize;
         let mut errors: Vec<String> = Vec::new();
+        let mut deleted_paths: Vec<PathBuf> = Vec::new();
         for key in &keys {
             if key.source != Source::Local {
                 continue;
@@ -1480,6 +1484,7 @@ impl AppModel {
             };
             match fs::remove_file(&entry.path) {
                 Ok(()) => {
+                    deleted_paths.push(entry.path.clone());
                     self.drafts.remove(key);
                     if self.selected.as_ref() == Some(key) {
                         self.selected = None;
@@ -1510,6 +1515,7 @@ impl AppModel {
                 errors.join(" ")
             )));
         }
+        self.refresh_menu_cache(&deleted_paths);
     }
 
     fn has_unsaved(&self) -> bool {
@@ -1709,12 +1715,14 @@ impl AppModel {
         }
         let mut errors: Vec<String> = Vec::new();
         let mut saved_files = 0usize;
+        let mut saved_paths: Vec<PathBuf> = Vec::new();
         for key in &keys {
             let Some(form) = self.drafts.remove(key) else {
                 continue;
             };
             match self.save_form_quiet(&form, false) {
-                Ok(()) => {
+                Ok(path) => {
+                    saved_paths.push(path);
                     saved_files += 1;
                 }
                 Err(error) => {
@@ -1747,6 +1755,7 @@ impl AppModel {
                 self.close_after_save = false;
             }
         }
+        self.refresh_menu_cache(&saved_paths);
     }
 
     /// Start a new local entry. The file is not on disk yet.
@@ -1932,6 +1941,7 @@ impl AppModel {
                 }
                 self.last_redo = None;
                 self.finish_save(&form, &saved_path, force_local);
+                self.refresh_menu_cache(std::slice::from_ref(&saved_path));
             }
             Err(error) => {
                 self.status = Some(Status::error(error));
@@ -1939,8 +1949,8 @@ impl AppModel {
         }
     }
 
-    /// Save one form without a status line. Used by Save all.
-    fn save_form_quiet(&mut self, form: &Form, force_local: bool) -> Result<(), String> {
+    /// Save one form without a status line. Used by Save all and group actions.
+    fn save_form_quiet(&mut self, form: &Form, force_local: bool) -> Result<PathBuf, String> {
         let path = self.savewrite(form, force_local)?;
         // Keep the backup for one-click undo. Save all can back up many files; the button restores the last one.
         let backup = desktop::backup_path(&path);
@@ -1948,7 +1958,35 @@ impl AppModel {
             self.last_backup = Some((backup, form.key.clone()));
         }
         self.last_redo = None;
-        Ok(())
+        Ok(path)
+    }
+
+    /// Run update-desktop-database for each folder that got a saved file.
+    /// Adds a short note to the status line when the tool is missing or fails.
+    fn refresh_menu_cache(&mut self, saved_paths: &[PathBuf]) {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for path in saved_paths {
+            if let Some(parent) = path.parent() {
+                let parent = parent.to_path_buf();
+                if !dirs.contains(&parent) {
+                    dirs.push(parent);
+                }
+            }
+        }
+        let mut notes: Vec<String> = Vec::new();
+        for dir in &dirs {
+            if let Some(note) = desktop::update_desktop_database(dir)
+                && !notes.contains(&note)
+            {
+                notes.push(note);
+            }
+        }
+        if !notes.is_empty()
+            && let Some(status) = &mut self.status
+        {
+            status.text.push(' ');
+            status.text.push_str(&notes.join(" "));
+        }
     }
 
     fn savewrite(&self, form: &Form, force_local: bool) -> Result<std::path::PathBuf, String> {
@@ -2100,6 +2138,7 @@ impl AppModel {
                         form.path.display()
                     )));
                 }
+                self.refresh_menu_cache(std::slice::from_ref(&form.path));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.reload_entries();
