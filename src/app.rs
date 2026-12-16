@@ -241,6 +241,10 @@ pub enum Message {
     FocusSearch,
     Select(EntryKey),
     Field(Field, String),
+    LocalizedField(usize, String),
+    LanguageInput(String),
+    AddLocalized,
+    RemoveLocalized(usize),
     ActionField(usize, ActionField, String),
     BrowseIcons(IconTarget),
     IconThemesLoaded(Vec<ThemeIcons>),
@@ -428,6 +432,8 @@ struct Form {
     raw: String,
     /// True for a new local entry that has no file on disk yet.
     is_new: bool,
+    /// Language code typed in the "Add language" field. Not saved.
+    new_language: String,
 }
 
 impl Form {
@@ -442,6 +448,7 @@ impl Form {
             original: entry.fields.clone(),
             raw,
             is_new: false,
+            new_language: String::new(),
         }
     }
 
@@ -456,6 +463,7 @@ impl Form {
             original: fields,
             raw: "[Desktop Entry]\nType=Application\n".to_owned(),
             is_new: true,
+            new_language: String::new(),
         }
     }
 
@@ -1096,6 +1104,50 @@ impl cosmic::Application for AppModel {
                 }
                 self.sync_draft();
             }
+            Message::LanguageInput(value) => {
+                if let Some(form) = &mut self.form {
+                    form.new_language = value;
+                }
+            }
+            Message::AddLocalized => {
+                if let Some(form) = &mut self.form
+                    && let Some(code) = normalize_language_code(&form.new_language)
+                {
+                    for base in ["Name", "GenericName", "Comment"] {
+                        let key = format!("{base}[{code}]");
+                        if !form.fields.localized.iter().any(|text| text.key == key) {
+                            form.fields.localized.push(desktop::LocalizedText {
+                                key,
+                                value: String::new(),
+                            });
+                        }
+                    }
+                    form.new_language.clear();
+                    self.status = None;
+                    self.confirm_delete = false;
+                }
+                self.sync_draft();
+            }
+            Message::LocalizedField(index, value) => {
+                if let Some(form) = &mut self.form
+                    && let Some(text) = form.fields.localized.get_mut(index)
+                {
+                    text.value = value;
+                    self.status = None;
+                    self.confirm_delete = false;
+                }
+                self.sync_draft();
+            }
+            Message::RemoveLocalized(index) => {
+                if let Some(form) = &mut self.form
+                    && index < form.fields.localized.len()
+                {
+                    form.fields.localized.remove(index);
+                    self.status = None;
+                    self.confirm_delete = false;
+                }
+                self.sync_draft();
+            }
             Message::SetVisible(visible) => {
                 if let Some(form) = &mut self.form {
                     form.fields.set_visible(visible);
@@ -1327,7 +1379,7 @@ impl AppModel {
         self.confirm_bulk_delete = false;
     }
 
-    /// The entries the sidebar shows now, in list order.
+        /// The entries the sidebar shows now, in list order.
     fn entries_for_page(&self, page: Page) -> Vec<&DesktopEntry> {
         let query_lower = self.query.trim().to_lowercase();
         let mut entries = desktop::entries_for_source(&self.entries, page.source())
@@ -1741,6 +1793,7 @@ impl AppModel {
         form.key = key.clone();
         form.path = self.user_dir.join(&file_name);
         form.is_new = true;
+        form.new_language.clear();
         // The copy is unsaved until Save. Make it dirty so Save is enabled.
         form.original = EntryFields::default();
         form.original.entry_type = "Application".to_owned();
@@ -3125,10 +3178,46 @@ impl AppModel {
                     .on_input(|value| Message::Field(Field::StartupWMClass, value)).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred),
             ));
 
-        let mut column = widget::column::with_capacity(4 + form.fields.actions_groups.len() * 2)
+        let mut translations = widget::settings::section::<Message>()
+            .title("Localized names and comments")
+            .add(field_column(
+                "Add language",
+                Some("Type a language code such as de or pt_BR. Add language creates Name[code], GenericName[code], and Comment[code] rows."),
+                widget::row::with_capacity(2)
+                    .push(
+                        widget::text_input::text_input("Language code, for example de", &form.new_language)
+                            .on_input(Message::LanguageInput).on_focus(Message::TextFieldFocused).on_unfocus(Message::TextFieldBlurred)
+                            .width(Length::Fill),
+                    )
+                    .push(widget::button::standard("Add language").on_press(Message::AddLocalized))
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+            ));
+        for (index, text) in form.fields.localized.iter().enumerate() {
+            translations = translations.add(field_column(
+                &text.key,
+                None,
+                widget::row::with_capacity(2)
+                    .push(
+                        widget::text_input::text_input("Value", &text.value)
+                            .on_input(move |value| Message::LocalizedField(index, value))
+                            .on_focus(Message::TextFieldFocused)
+                            .on_unfocus(Message::TextFieldBlurred)
+                            .width(Length::Fill),
+                    )
+                    .push(widget::button::text("Remove").on_press(Message::RemoveLocalized(index)))
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+            ));
+        }
+
+        let mut column = widget::column::with_capacity(5 + form.fields.actions_groups.len() * 2)
             .push(identity)
             .push(menu)
             .push(launch)
+            .push(translations)
             .spacing(space.space_l)
             .width(Length::Fill);
 
@@ -3989,6 +4078,22 @@ fn load_config() -> Option<cosmic::cosmic_config::Config> {
     cosmic::cosmic_config::Config::new(APP_ID, CONFIG_VERSION).ok()
 }
 
+/// A language code typed by the user, or None when it is not valid.
+/// The code may have letters, digits, `_`, `-`, `@`, and `.`.
+fn normalize_language_code(input: &str) -> Option<String> {
+    let code = input.trim();
+    if code.is_empty() || code.len() > 32 {
+        return None;
+    }
+    if !code
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '@' | '.'))
+    {
+        return None;
+    }
+    Some(code.to_owned())
+}
+
 /// Window size settings for the main editor window.
 pub fn window_size() -> Size {
     Size::new(1180.0, 780.0)
@@ -4311,6 +4416,17 @@ mod hidden_group_tests {
         assert_eq!(ViewMode::List.columns(), 1);
         assert_eq!(ViewMode::Compact.columns(), 4);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn language_codes_accept_simple_codes_only() {
+        assert_eq!(normalize_language_code(" de "), Some("de".to_owned()));
+        assert_eq!(normalize_language_code("pt_BR"), Some("pt_BR".to_owned()));
+        assert_eq!(normalize_language_code("sr@latin"), Some("sr@latin".to_owned()));
+        assert_eq!(normalize_language_code(""), None);
+        assert_eq!(normalize_language_code("de]"), None);
+        assert_eq!(normalize_language_code("de fr"), None);
+        assert_eq!(normalize_language_code(&"a".repeat(33)), None);
     }
 
     #[test]

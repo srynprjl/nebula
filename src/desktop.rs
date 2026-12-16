@@ -56,6 +56,15 @@ pub struct EntryFields {
     pub hidden: bool,
     /// One item per `[Desktop Action <id>]` group, in file order.
     pub actions_groups: Vec<ActionGroup>,
+    /// Localized Name/GenericName/Comment keys, in file order.
+    pub localized: Vec<LocalizedText>,
+}
+
+/// One localized value such as `Name[de]`. `key` is the full key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalizedText {
+    pub key: String,
+    pub value: String,
 }
 
 /// One `[Desktop Action <id>]` group from the Desktop Entry Specification.
@@ -93,6 +102,7 @@ impl Default for EntryFields {
             no_display: false,
             hidden: false,
             actions_groups: Vec::new(),
+            localized: Vec::new(),
         }
     }
 }
@@ -649,7 +659,14 @@ pub fn parse_fields(raw: &str) -> Option<EntryFields> {
             "Terminal" => fields.terminal = value.trim().eq_ignore_ascii_case("true"),
             "NoDisplay" => fields.no_display = value.trim().eq_ignore_ascii_case("true"),
             "Hidden" => fields.hidden = value.trim().eq_ignore_ascii_case("true"),
-            _ => {}
+            _ => {
+                if localized_base(key).is_some() {
+                    fields.localized.push(LocalizedText {
+                        key: key.to_owned(),
+                        value: decode_string(value),
+                    });
+                }
+            }
         }
     }
 
@@ -662,15 +679,15 @@ pub fn parse_fields(raw: &str) -> Option<EntryFields> {
 /// comments, localized keys, and other groups, is kept byte-for-byte apart from
 /// the file's line endings being normalized to its existing style.
 pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String {
-    let mut pending: Vec<(&'static str, String)> = Vec::new();
+    let mut pending: Vec<(String, String)> = Vec::new();
     // Keys the user cleared. Their line is removed from the file.
     // No empty `Key=` line is written for them.
-    let mut removals: Vec<&'static str> = Vec::new();
+    let mut removals: Vec<String> = Vec::new();
 
     macro_rules! update_string {
         ($field:ident, $key:literal) => {
             if new.$field != old.$field {
-                pending.push(($key, encode_string(&new.$field)));
+                pending.push(($key.to_owned(), encode_string(&new.$field)));
             }
         };
     }
@@ -680,9 +697,9 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
         ($field:ident, $key:literal) => {
             if new.$field != old.$field {
                 if new.$field.trim().is_empty() {
-                    removals.push($key);
+                    removals.push($key.to_owned());
                 } else {
-                    pending.push(($key, encode_string(&new.$field)));
+                    pending.push(($key.to_owned(), encode_string(&new.$field)));
                 }
             }
         };
@@ -705,23 +722,57 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
     update_optional_string!(not_show_in, "NotShowIn");
 
     if new.terminal != old.terminal {
-        pending.push(("Terminal", bool_value(new.terminal).to_owned()));
+        pending.push(("Terminal".to_owned(), bool_value(new.terminal).to_owned()));
     }
 
     if new.dbus_activatable != old.dbus_activatable {
         pending.push((
-            "DBusActivatable",
+            "DBusActivatable".to_owned(),
             bool_value(new.dbus_activatable).to_owned(),
         ));
     }
 
     if new.startup_notify != old.startup_notify {
-        pending.push(("StartupNotify", bool_value(new.startup_notify).to_owned()));
+        pending.push((
+            "StartupNotify".to_owned(),
+            bool_value(new.startup_notify).to_owned(),
+        ));
     }
 
     if new.no_display != old.no_display || new.hidden != old.hidden {
-        pending.push(("NoDisplay", bool_value(new.no_display).to_owned()));
-        pending.push(("Hidden", bool_value(new.hidden).to_owned()));
+        pending.push(("NoDisplay".to_owned(), bool_value(new.no_display).to_owned()));
+        pending.push(("Hidden".to_owned(), bool_value(new.hidden).to_owned()));
+    }
+
+    // Localized values: change lines in place, add new keys at the end of
+    // the group, and remove a line when its value is cleared or the row is
+    // removed.
+    for old_text in &old.localized {
+        match new
+            .localized
+            .iter()
+            .find(|text| text.key == old_text.key)
+        {
+            Some(new_text) if new_text.value != old_text.value => {
+                if new_text.value.trim().is_empty() {
+                    removals.push(old_text.key.clone());
+                } else {
+                    pending.push((old_text.key.clone(), encode_string(&new_text.value)));
+                }
+            }
+            None => removals.push(old_text.key.clone()),
+            _ => {}
+        }
+    }
+    for new_text in &new.localized {
+        if !new_text.value.trim().is_empty()
+            && !old
+                .localized
+                .iter()
+                .any(|old_text| old_text.key == new_text.key)
+        {
+            pending.push((new_text.key.clone(), encode_string(&new_text.value)));
+        }
     }
 
     let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
@@ -742,8 +793,8 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
     let mut in_desktop_entry = false;
     let mut found_group = false;
     // Pending edits for the current `[Desktop Action <id>]` group.
-    let mut action_pending: Vec<(&'static str, String)> = Vec::new();
-    let mut action_removals: Vec<&'static str> = Vec::new();
+    let mut action_pending: Vec<(String, String)> = Vec::new();
+    let mut action_removals: Vec<String> = Vec::new();
     let mut current_action: Option<usize> = None;
     let mut skipping_action = false;
     let added_actions: Vec<&ActionGroup> = new
@@ -793,9 +844,10 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
                     ($field:ident, $key:literal) => {
                         if new_action.$field != old_action.$field {
                             if new_action.$field.trim().is_empty() {
-                                action_removals.push($key);
+                                action_removals.push($key.to_owned());
                             } else {
-                                action_pending.push(($key, encode_string(&new_action.$field)));
+                                action_pending
+                                    .push(($key.to_owned(), encode_string(&new_action.$field)));
                             }
                         }
                     };
@@ -804,9 +856,9 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
                 update_action_string!(icon, "Icon");
                 if new_action.exec != old_action.exec {
                     if new_action.exec.trim().is_empty() {
-                        action_removals.push("Exec");
+                        action_removals.push("Exec".to_owned());
                     } else {
-                        action_pending.push(("Exec", new_action.exec.clone()));
+                        action_pending.push(("Exec".to_owned(), new_action.exec.clone()));
                     }
                 }
             }
@@ -824,14 +876,14 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
             let key = key.trim();
             if let Some(position) = action_removals
                 .iter()
-                .position(|removed_key| *removed_key == key)
+                .position(|removed_key| removed_key == key)
             {
                 action_removals.remove(position);
                 continue;
             }
             if let Some(position) = action_pending
                 .iter()
-                .position(|(pending_key, _)| *pending_key == key)
+                .position(|(pending_key, _)| pending_key == key)
             {
                 let (_, value) = action_pending.remove(position);
                 out.push(format!("{key}={value}"));
@@ -841,13 +893,13 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
 
         if in_desktop_entry && let Some((key, _)) = line.split_once('=') {
             let key = key.trim();
-            if let Some(position) = removals.iter().position(|removed_key| *removed_key == key) {
+            if let Some(position) = removals.iter().position(|removed_key| removed_key == key) {
                 removals.remove(position);
                 continue;
             }
             if let Some(position) = pending
                 .iter()
-                .position(|(pending_key, _)| *pending_key == key)
+                .position(|(pending_key, _)| pending_key == key)
             {
                 let (_, value) = pending.remove(position);
                 out.push(format!("{key}={value}"));
@@ -882,6 +934,20 @@ pub fn render_fields(raw: &str, old: &EntryFields, new: &EntryFields) -> String 
     rendered
 }
 
+/// The base key of a localized value such as `Name[de]`, or `None`.
+pub fn localized_base(key: &str) -> Option<&'static str> {
+    for base in ["Name", "GenericName", "Comment"] {
+        if let Some(rest) = key.strip_prefix(base)
+            && rest.starts_with('[')
+            && rest.ends_with(']')
+            && rest.len() > 2
+        {
+            return Some(base);
+        }
+    }
+    None
+}
+
 /// The action id in a `[Desktop Action <id>]` header, or `None`.
 fn action_id_of_group(header: &str) -> Option<&str> {
     let inner = header.trim_start_matches('[').trim_end_matches(']');
@@ -910,7 +976,7 @@ fn append_added_actions(out: &mut Vec<String>, added: &[&ActionGroup], appended:
     }
 }
 
-fn flush_pending(out: &mut Vec<String>, pending: &mut Vec<(&'static str, String)>) {
+fn flush_pending(out: &mut Vec<String>, pending: &mut Vec<(String, String)>) {
     for (key, value) in pending.drain(..) {
         out.push(format!("{key}={value}"));
     }
@@ -1411,6 +1477,42 @@ mod tests {
         assert_eq!(exec_program("env FOO=bar app --x"), "app");
         assert_eq!(exec_program("FOO=bar app"), "app");
         assert_eq!(exec_program(""), "");
+    }
+
+    #[test]
+    fn localized_keys_parse_edit_add_and_remove() {
+        let raw = "[Desktop Entry]\nType=Application\nName=App\nName[de]=Alt\nComment[de]=Kommentar\nExec=app\n";
+        let old = parse_fields(raw).unwrap();
+        assert_eq!(old.localized.len(), 2);
+        assert_eq!(old.localized[0].key, "Name[de]");
+        assert_eq!(old.localized[0].value, "Alt");
+        assert_eq!(old.localized[1].key, "Comment[de]");
+
+        let mut new = old.clone();
+        new.localized[0].value = "Neu".to_owned();
+        new.localized[1].value.clear();
+        new.localized.push(LocalizedText {
+            key: "Name[fr]".to_owned(),
+            value: "Nouveau".to_owned(),
+        });
+        // An empty new row is not written.
+        new.localized.push(LocalizedText {
+            key: "Comment[fr]".to_owned(),
+            value: String::new(),
+        });
+        let rendered = render_fields(raw, &old, &new);
+        assert!(rendered.contains("\nName[de]=Neu\n"));
+        assert!(!rendered.contains("Comment[de]"));
+        assert!(rendered.contains("\nName[fr]=Nouveau\n"));
+        assert!(!rendered.contains("Comment[fr]"));
+        let back = parse_fields(&rendered).unwrap();
+        assert_eq!(back.localized.len(), 2);
+        assert_eq!(back.localized[0].key, "Name[de]");
+        assert_eq!(back.localized[1].key, "Name[fr]");
+        assert_eq!(back.name, "App");
+        assert_eq!(localized_base("Name[de]"), Some("Name"));
+        assert_eq!(localized_base("Name[]"), None);
+        assert_eq!(localized_base("Name"), None);
     }
 
     #[test]
