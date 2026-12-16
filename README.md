@@ -44,7 +44,7 @@ You can search entries, open one entry, change its fields, and save your changes
 - **Preserved file content** — Comments, localized names, and unknown keys stay in the file.
 - **Icon support** — Theme icons and image paths work. PNG, JPEG, GIF, WebP, TIFF, BMP, ICO, and SVG files are supported. **Browse** opens an icon browser for theme icons. **Choose file** opens a file chooser for PNG and other image files.
 - **Icon preview** — A preview under each Icon field shows the picture for the typed name or path, with a short message if it was not found. **Browse** and **Choose file** each show a large preview of the icon or file under the mouse, with its name and theme or folder path. The icon browser reads icon themes in the background and shows icons in pages, so it opens without a delay.
-- **Keyboard shortcuts** — Use Ctrl+S to save, Ctrl+Z to undo the last save, Ctrl+Y to redo it, Ctrl+R to refresh the list, and other shortcuts without a mouse.
+- **Keyboard shortcuts** — Use Ctrl+S to save, Ctrl+Z to undo the last save, Ctrl+Y to redo it, Ctrl+R to refresh the list, and other shortcuts without a mouse. The arrow keys move through the app list and open the entry under them. In Select mode, Enter checks the open app.
 - **Native look** — The app uses libcosmic, so it follows your desktop theme and accent colors.
 - **Fast startup** — The window opens at once, then reads application files on worker threads. The sidebar draws only the rows on screen, so a long list does not load every icon. Sorting and search compare text without building new strings on each redraw, and file text is read only for the entry you open.
 
@@ -88,7 +88,9 @@ You can also delete a local file. The app asks you to confirm before it deletes 
 | Ctrl+Shift+R | Revert changes in the open entry |
 | Ctrl+D | Duplicate app |
 | Ctrl+F | Focus the search field |
-| Escape | Close a picker, or cancel a prompt |
+| Arrow keys | Move through the app list and open the entry |
+| Enter | Check the open app in Select mode |
+| Escape | Close a picker, leave Select mode, or cancel a prompt |
 
 ## Install and run
 

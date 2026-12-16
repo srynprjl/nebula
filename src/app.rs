@@ -286,6 +286,8 @@ pub enum Message {
     Delete,
     ConfirmDelete,
     CancelDelete,
+    MoveSelection(MoveDir),
+    ActivateSelected,
     ToggleSelecting,
     ToggleChecked(EntryKey),
     BulkClear,
@@ -331,6 +333,15 @@ impl menu::action::MenuAction for MenuAction {
 
 /// What one keyboard shortcut does. Menu actions send their menu message,
 /// so a menu item and its shortcut share one action.
+/// A move in the app list with the arrow keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShortcutAction {
     Menu(MenuAction),
@@ -339,6 +350,8 @@ pub enum ShortcutAction {
     DuplicateApp,
     FocusSearch,
     Escape,
+    Move(MoveDir),
+    Activate,
 }
 
 impl ShortcutAction {
@@ -351,6 +364,8 @@ impl ShortcutAction {
             Self::DuplicateApp => Message::DuplicateApp,
             Self::FocusSearch => Message::FocusSearch,
             Self::Escape => Message::Escape,
+            Self::Move(dir) => Message::MoveSelection(dir),
+            Self::Activate => Message::ActivateSelected,
         }
     }
 
@@ -1210,6 +1225,14 @@ impl cosmic::Application for AppModel {
             Message::CancelDelete => {
                 self.confirm_delete = false;
             }
+            Message::MoveSelection(dir) => self.move_selection(dir),
+            Message::ActivateSelected => {
+                if self.selecting
+                    && let Some(key) = self.selected.clone()
+                {
+                    return self.update(Message::ToggleChecked(key));
+                }
+            }
             Message::ToggleSelecting => {
                 self.selecting = !self.selecting;
                 if !self.selecting {
@@ -1302,6 +1325,47 @@ impl AppModel {
         self.selecting = false;
         self.checked.clear();
         self.confirm_bulk_delete = false;
+    }
+
+    /// The entries the sidebar shows now, in list order.
+    fn entries_for_page(&self, page: Page) -> Vec<&DesktopEntry> {
+        let query_lower = self.query.trim().to_lowercase();
+        let mut entries = desktop::entries_for_source(&self.entries, page.source())
+            .into_iter()
+            .filter(|entry| !(self.hide_hidden_apps && !entry.fields.visible()))
+            .filter(|entry| desktop::matches_query_lower(entry, &query_lower))
+            .collect::<Vec<_>>();
+        self.order_entries(&mut entries);
+        entries
+    }
+
+    /// Move the open entry through the sidebar with the arrow keys.
+    /// In a grid, left and right move one tile and up and down move a row.
+    fn move_selection(&mut self, dir: MoveDir) {
+        if self.active_page() == Page::Settings
+            || self.show_about
+            || self.confirm_close
+            || self.icon_browser.is_some()
+            || self.icon_files.is_some()
+        {
+            return;
+        }
+        let keys: Vec<EntryKey> = self
+            .entries_for_page(self.active_page())
+            .into_iter()
+            .map(DesktopEntry::key)
+            .collect();
+        let current = self
+            .selected
+            .as_ref()
+            .and_then(|selected| keys.iter().position(|key| key == selected));
+        let columns = self.view_mode.columns();
+        let list_mode = self.view_mode == ViewMode::List;
+        if let Some(target) = move_index(current, keys.len(), columns, list_mode, dir)
+            && current != Some(target)
+        {
+            self.select(keys[target].clone());
+        }
     }
 
     /// Hide or show every checked entry. Each file is saved on its own.
@@ -3791,8 +3855,14 @@ fn char_bind(modifiers: &[menu::key_bind::Modifier], key: &str) -> menu::KeyBind
 /// The one shortcut table. Menu labels come from the same entries, so the
 /// menu text and the key handling cannot drift apart.
 fn shortcuts() -> &'static [(menu::KeyBind, ShortcutAction)] {
-    use ShortcutAction::{DuplicateApp, Escape, FocusSearch, Menu, RedoLastSave, UndoLastSave};
+    use ShortcutAction::{
+        Activate, DuplicateApp, Escape, FocusSearch, Menu, Move, RedoLastSave, UndoLastSave,
+    };
     use menu::key_bind::Modifier::{Ctrl, Shift};
+    let arrow = |named: keyboard::key::Named| menu::KeyBind {
+        modifiers: Vec::new(),
+        key: Key::Named(named),
+    };
     static TABLE: OnceLock<Vec<(menu::KeyBind, ShortcutAction)>> = OnceLock::new();
     TABLE.get_or_init(|| {
         vec![
@@ -3820,8 +3890,75 @@ fn shortcuts() -> &'static [(menu::KeyBind, ShortcutAction)] {
                 },
                 Escape,
             ),
+            (arrow(keyboard::key::Named::ArrowLeft), Move(MoveDir::Left)),
+            (arrow(keyboard::key::Named::ArrowRight), Move(MoveDir::Right)),
+            (arrow(keyboard::key::Named::ArrowUp), Move(MoveDir::Up)),
+            (arrow(keyboard::key::Named::ArrowDown), Move(MoveDir::Down)),
+            (arrow(keyboard::key::Named::Enter), Activate),
         ]
     })
+}
+
+/// The entry index to open after an arrow key. `columns` is the number
+/// of tiles in a grid row. In list mode left and right do nothing.
+fn move_index(
+    current: Option<usize>,
+    len: usize,
+    columns: usize,
+    list_mode: bool,
+    dir: MoveDir,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let columns = columns.max(1);
+    let Some(index) = current else {
+        return Some(match dir {
+            MoveDir::Up | MoveDir::Left => len - 1,
+            MoveDir::Right | MoveDir::Down => 0,
+        });
+    };
+    if index >= len {
+        return None;
+    }
+    let target = if list_mode {
+        match dir {
+            MoveDir::Up => index.saturating_sub(1),
+            MoveDir::Down => (index + 1).min(len - 1),
+            MoveDir::Left | MoveDir::Right => index,
+        }
+    } else {
+        let column = index % columns;
+        match dir {
+            MoveDir::Left => {
+                if column == 0 {
+                    index
+                } else {
+                    index - 1
+                }
+            }
+            MoveDir::Right => {
+                if column + 1 >= columns || index + 1 >= len {
+                    index
+                } else {
+                    index + 1
+                }
+            }
+            MoveDir::Up => index.saturating_sub(columns),
+            MoveDir::Down => {
+                if index + columns < len {
+                    index + columns
+                } else {
+                    index
+                }
+            }
+        }
+    };
+    // A move past the first or last row keeps the current entry.
+    if dir == MoveDir::Up && index < columns && !list_mode {
+        return Some(index);
+    }
+    Some(target)
 }
 
 /// Menu shortcut labels, built from the shortcut table.
@@ -3917,6 +4054,40 @@ mod hidden_group_tests {
             .map(ShortcutAction::message),
             Some(Message::Escape)
         ));
+    }
+
+    #[test]
+    fn arrow_keys_move_through_grid_and_list() {
+        // Grid with 3 columns and 7 entries.
+        assert_eq!(move_index(None, 7, 3, false, MoveDir::Down), Some(0));
+        assert_eq!(move_index(None, 7, 3, false, MoveDir::Up), Some(6));
+        assert_eq!(move_index(Some(0), 7, 3, false, MoveDir::Right), Some(1));
+        assert_eq!(move_index(Some(1), 7, 3, false, MoveDir::Down), Some(4));
+        assert_eq!(move_index(Some(4), 7, 3, false, MoveDir::Down), Some(4));
+        assert_eq!(move_index(Some(1), 7, 3, false, MoveDir::Up), Some(1));
+        assert_eq!(move_index(Some(2), 7, 3, false, MoveDir::Right), Some(2));
+        assert_eq!(move_index(Some(0), 7, 3, false, MoveDir::Left), Some(0));
+        assert_eq!(move_index(Some(6), 7, 3, false, MoveDir::Down), Some(6));
+        // List mode: up and down move one row. Left and right do nothing.
+        assert_eq!(move_index(Some(1), 7, 1, true, MoveDir::Down), Some(2));
+        assert_eq!(move_index(Some(1), 7, 1, true, MoveDir::Up), Some(0));
+        assert_eq!(move_index(Some(1), 7, 1, true, MoveDir::Right), Some(1));
+        assert_eq!(move_index(Some(0), 1, 1, true, MoveDir::Up), Some(0));
+        assert_eq!(move_index(None, 0, 3, false, MoveDir::Down), None);
+        let down = shortcut_action(
+            &Key::Named(keyboard::key::Named::ArrowDown),
+            Modifiers::empty(),
+            None,
+        )
+        .map(ShortcutAction::message);
+        assert!(matches!(down, Some(Message::MoveSelection(MoveDir::Down))));
+        let enter = shortcut_action(
+            &Key::Named(keyboard::key::Named::Enter),
+            Modifiers::empty(),
+            None,
+        )
+        .map(ShortcutAction::message);
+        assert!(matches!(enter, Some(Message::ActivateSelected)));
     }
 
     #[test]
