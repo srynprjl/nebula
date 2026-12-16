@@ -35,6 +35,7 @@ You can search entries, open one entry, change its fields, and save your changes
 - **Grid view** — Browse applications as large icon tiles.
 - **Fast search** — Find entries by name, ID, command, icon, categories, or keywords.
 - **System and local views** — See system files, local files, and local overrides clearly.
+- **Settings tab** — Open **Settings** in the side bar. **Hidden apps last** moves hidden apps to the end of the list. **Hide hidden apps** removes hidden apps from the list until you turn it off. Both choices are saved between launches. **About** is in the top bar.
 - **Safe saving** — Local files are saved atomically. Read-only system files become local overrides. Before each save, the file being replaced is copied to a `<name>.nebula-backup` file beside it. **Undo last save** in the editor footer restores that copy with one click.
 - **Duplicate an app** — **Duplicate app** in the editor footer makes an unsaved local copy named “(copy)”. Click **Save** to write it as its own menu entry.
 - **Actions list check** — The editor warns when the `Actions` list and the `[Desktop Action]` groups do not match (a listed name with no group, or a group not in the list), and it will not save until they match. **Add action group** creates a new group and adds it to the list. **Remove this action group** deletes a group and its list name.

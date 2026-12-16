@@ -23,6 +23,7 @@ const WINDOW_TITLE: &str = "Nebula";
 /// Config version and key for the saved “Hidden apps last” choice.
 const CONFIG_VERSION: u64 = 1;
 const GROUP_HIDDEN_KEY: &str = "group_hidden_apps";
+const HIDE_HIDDEN_KEY: &str = "hide_hidden_apps";
 const SORT_MODE_KEY: &str = "sort_mode";
 const SIDEBAR_WIDTH: f32 = 350.0;
 // One fixed size for every grid tile. The sidebar text area is
@@ -49,7 +50,7 @@ pub enum Page {
     All,
     System,
     Local,
-    About,
+    Settings,
 }
 
 impl Page {
@@ -58,7 +59,7 @@ impl Page {
             Self::All => "Applications",
             Self::System => "System entries",
             Self::Local => "Local entries",
-            Self::About => "About",
+            Self::Settings => "Settings",
         }
     }
 
@@ -66,7 +67,7 @@ impl Page {
         match self {
             Self::System => Some(Source::System),
             Self::Local => Some(Source::Local),
-            Self::All | Self::About => None,
+            Self::All | Self::Settings => None,
         }
     }
 }
@@ -178,6 +179,9 @@ pub enum Message {
     ClearSearch,
     SortBy(usize),
     GroupHiddenApps(bool),
+    HideHiddenApps(bool),
+    ShowAbout,
+    CloseAbout,
     Refresh,
     EntriesLoaded(desktop::ScanResult),
     /// The sidebar list scrolled: top offset and visible height in pixels.
@@ -242,7 +246,7 @@ pub enum MenuAction {
     ShowAll,
     ShowSystem,
     ShowLocal,
-    About,
+    Settings,
 }
 
 impl menu::action::MenuAction for MenuAction {
@@ -258,7 +262,7 @@ impl menu::action::MenuAction for MenuAction {
             Self::ShowAll => Message::GoTo(Page::All),
             Self::ShowSystem => Message::GoTo(Page::System),
             Self::ShowLocal => Message::GoTo(Page::Local),
-            Self::About => Message::GoTo(Page::About),
+            Self::Settings => Message::GoTo(Page::Settings),
         }
     }
 }
@@ -391,6 +395,13 @@ pub struct AppModel {
     /// Move hidden entries after visible entries.
     /// Saved between launches. On by default the first time.
     group_hidden_apps: bool,
+    /// Remove hidden entries from the sidebar list.
+    /// Saved between launches. Off by default.
+    hide_hidden_apps: bool,
+    /// True while the About screen is shown from the top bar.
+    show_about: bool,
+    /// The list page the user came from before opening Settings.
+    settings_from: Option<Page>,
     /// Settings store for the saved choices. None if it cannot be opened.
     config: Option<cosmic::cosmic_config::Config>,
     sort_mode: SortMode,
@@ -448,9 +459,9 @@ impl cosmic::Application for AppModel {
             .data::<Page>(Page::Local)
             .icon(icon::from_name("user-home-symbolic"));
         nav.insert()
-            .text(Page::About.title())
-            .data::<Page>(Page::About)
-            .icon(icon::from_name("help-about-symbolic"));
+            .text(Page::Settings.title())
+            .data::<Page>(Page::Settings)
+            .icon(icon::from_name("emblem-system-symbolic"));
         nav.activate_position(0);
 
         let about = About::default()
@@ -479,6 +490,14 @@ impl cosmic::Application for AppModel {
             })
             .unwrap_or(true);
 
+        let hide_hidden_apps = config
+            .as_ref()
+            .and_then(|config| {
+                use cosmic::cosmic_config::ConfigGet;
+                config.get::<bool>(HIDE_HIDDEN_KEY).ok()
+            })
+            .unwrap_or(false);
+
         let sort_mode = config
             .as_ref()
             .and_then(|config| {
@@ -500,6 +519,9 @@ impl cosmic::Application for AppModel {
             form: None,
             query: String::new(),
             group_hidden_apps,
+            hide_hidden_apps,
+            show_about: false,
+            settings_from: None,
             config,
             sort_mode,
             drafts: HashMap::new(),
@@ -553,13 +575,22 @@ impl cosmic::Application for AppModel {
                         menu::Item::Button("All applications", None, MenuAction::ShowAll),
                         menu::Item::Button("System entries", None, MenuAction::ShowSystem),
                         menu::Item::Button("Local entries", None, MenuAction::ShowLocal),
-                        menu::Item::Button("About", None, MenuAction::About),
+                        menu::Item::Button("Settings", None, MenuAction::Settings),
                     ],
                 ),
             ),
         ]);
 
         vec![menu_bar.into()]
+    }
+
+    fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
+        vec![
+            widget::button::icon(icon::from_name("help-about-symbolic"))
+                .tooltip("About Nebula")
+                .on_press(Message::ShowAbout)
+                .into(),
+        ]
     }
 
     fn on_app_exit(&mut self) -> Option<Self::Message> {
@@ -616,8 +647,20 @@ impl cosmic::Application for AppModel {
     fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<cosmic::Action<Self::Message>> {
         let previous = self.active_page();
         self.nav.activate(id);
-        if self.active_page() != previous {
-            self.on_page_changed();
+        let current = self.active_page();
+        if current != previous {
+            if current == Page::Settings {
+                self.settings_from = Some(previous);
+            }
+            // Keep the open entry when you visit Settings and come back.
+            let keep = current == Page::Settings
+                || (previous == Page::Settings && self.settings_from == Some(current));
+            if previous == Page::Settings {
+                self.settings_from = None;
+            }
+            if !keep {
+                self.on_page_changed();
+            }
         }
         self.update_title()
     }
@@ -632,10 +675,13 @@ impl cosmic::Application for AppModel {
         if self.confirm_close {
             return self.view_close_prompt();
         }
+        if self.show_about {
+            return self.view_about();
+        }
 
         let page = self.active_page();
-        if page == Page::About {
-            return self.view_about();
+        if page == Page::Settings {
+            return self.view_settings();
         }
 
         let sidebar = self.view_sidebar(page);
@@ -681,6 +727,19 @@ impl cosmic::Application for AppModel {
                     use cosmic::cosmic_config::ConfigSet;
                     let _ = config.set(GROUP_HIDDEN_KEY, group);
                 }
+            }
+            Message::HideHiddenApps(hide) => {
+                self.hide_hidden_apps = hide;
+                if let Some(config) = &self.config {
+                    use cosmic::cosmic_config::ConfigSet;
+                    let _ = config.set(HIDE_HIDDEN_KEY, hide);
+                }
+            }
+            Message::ShowAbout => {
+                self.show_about = true;
+            }
+            Message::CloseAbout => {
+                self.show_about = false;
             }
             Message::Refresh => self.refresh(true),
             Message::EntriesLoaded(scan) => {
@@ -968,6 +1027,8 @@ impl cosmic::Application for AppModel {
                 } else if self.confirm_close {
                     self.confirm_close = false;
                     self.close_after_save = false;
+                } else if self.show_about {
+                    self.show_about = false;
                 }
             }
             Message::DiscardAll => {
@@ -1958,8 +2019,13 @@ impl AppModel {
     fn view_about(&self) -> Element<'_, Message> {
         let space = cosmic::theme::spacing();
         let about = widget::about(&self.about, |url| Message::LaunchUrl(url.to_string()));
+        let content = widget::column::with_capacity(2)
+            .push(about)
+            .push(widget::button::standard("Close").on_press(Message::CloseAbout))
+            .spacing(space.space_s)
+            .align_x(Alignment::Center);
 
-        widget::container(about)
+        widget::container(content)
             .class(cosmic::theme::Container::Background)
             .padding(space.space_xl)
             .width(Length::Fill)
@@ -1969,9 +2035,64 @@ impl AppModel {
             .into()
     }
 
+    fn view_settings(&self) -> Element<'_, Message> {
+        let space = cosmic::theme::spacing();
+        let hidden_count = self
+            .entries
+            .iter()
+            .filter(|entry| !entry.fields.visible())
+            .count();
+        let hidden_section = widget::settings::section::<Message>()
+            .title("Hidden apps")
+            .add(
+                widget::settings::item::builder("Hidden apps last")
+                    .description(
+                        "On: hidden apps show after the other apps in the list. Off: they sort with the other apps. Hidden apps have NoDisplay=true or Hidden=true.",
+                    )
+                    .control(
+                        widget::toggler(self.group_hidden_apps)
+                            .on_toggle(Message::GroupHiddenApps),
+                    ),
+            )
+            .add(
+                widget::settings::item::builder("Hide hidden apps")
+                    .description(
+                        "On: hidden apps do not show in the app list. Off: they show with a Hidden mark. The files stay on disk.",
+                    )
+                    .control(
+                        widget::toggler(self.hide_hidden_apps)
+                            .on_toggle(Message::HideHiddenApps),
+                    ),
+            );
+        let count = widget::text::caption(format!(
+            "{} hidden {} right now.",
+            hidden_count,
+            if hidden_count == 1 { "app" } else { "apps" }
+        ));
+        let content = widget::column::with_capacity(3)
+            .push(widget::text::title2("Settings"))
+            .push(hidden_section)
+            .push(count)
+            .spacing(space.space_s)
+            .width(Length::Fixed(720.0));
+
+        widget::container(content)
+            .class(cosmic::theme::Container::Background)
+            .padding(space.space_xl)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Top)
+            .into()
+    }
+
     fn view_sidebar(&self, page: Page) -> Element<'_, Message> {
         let space = cosmic::theme::spacing();
-        let all_for_page = desktop::entries_for_source(&self.entries, page.source());
+        let all_for_page: Vec<&DesktopEntry> =
+            desktop::entries_for_source(&self.entries, page.source())
+                .into_iter()
+                .filter(|entry| !(self.hide_hidden_apps && !entry.fields.visible()))
+                .collect();
         let total = all_for_page.len();
         let query_lower = self.query.trim().to_lowercase();
         let mut entries = all_for_page
@@ -1998,11 +2119,6 @@ impl AppModel {
             .on_input(Message::Search)
             .on_clear(Message::ClearSearch);
 
-        let visible_count = entries
-            .iter()
-            .filter(|entry| entry.fields.visible())
-            .count();
-        let hidden_count = entries.len() - visible_count;
         let sort_row = widget::row::with_capacity(3)
             .push(widget::text::caption("Sort"))
             .push(widget::space::horizontal())
@@ -2045,19 +2161,6 @@ impl AppModel {
         // fixed-width cells instead of the grid widget: the grid widget
         // sizes its columns from the widest cell, so long names made the
         // whole grid wider than the panel.
-        let hidden_toggle =
-            widget::toggler(self.group_hidden_apps).on_toggle(Message::GroupHiddenApps);
-        let hidden_label = if self.group_hidden_apps && hidden_count > 0 {
-            widget::text::caption(format!("Hidden apps last ({hidden_count})"))
-        } else {
-            widget::text::caption("Hidden apps last")
-        };
-        let hidden_row = widget::row::with_capacity(3)
-            .push(hidden_label)
-            .push(widget::space::horizontal())
-            .push(hidden_toggle)
-            .align_y(Alignment::Center)
-            .width(Length::Fill);
         // The sidebar is a fixed 350px wide panel. Each tile has one
         // fixed size (TILE_WIDTH x TILE_HEIGHT), so every tile is the
         // same size. Long names wrap to at most two lines and then cut
@@ -2257,7 +2360,6 @@ impl AppModel {
             .push(search)
             .push(count_row)
             .push(sort_row)
-            .push(hidden_row)
             .push(drafts_row)
             .push(list_area)
             .spacing(space.space_s)
@@ -3368,6 +3470,33 @@ mod hidden_group_tests {
         let saved = Config::with_custom_path(APP_ID, CONFIG_VERSION, root.clone())
             .unwrap()
             .get::<bool>(GROUP_HIDDEN_KEY)
+            .unwrap();
+        assert!(saved);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hide_hidden_choice_defaults_false_and_round_trips() {
+        use cosmic::cosmic_config::{Config, ConfigGet, ConfigSet};
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "nebula-hide-hidden-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = Config::with_custom_path(APP_ID, CONFIG_VERSION, root.clone()).unwrap();
+
+        let missing = config.get::<bool>(HIDE_HIDDEN_KEY);
+        assert!(missing.is_err());
+        assert!(!missing.unwrap_or(false));
+
+        config.set(HIDE_HIDDEN_KEY, true).unwrap();
+        let saved = Config::with_custom_path(APP_ID, CONFIG_VERSION, root.clone())
+            .unwrap()
+            .get::<bool>(HIDE_HIDDEN_KEY)
             .unwrap();
         assert!(saved);
         let _ = std::fs::remove_dir_all(&root);
