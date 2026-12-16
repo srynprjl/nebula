@@ -467,8 +467,10 @@ impl Form {
 
     /// Start a blank local entry. The file is not on disk yet.
     fn new_local(key: EntryKey, path: std::path::PathBuf) -> Self {
-        let mut fields = EntryFields::default();
-        fields.entry_type = "Application".to_owned();
+        let fields = EntryFields {
+            entry_type: "Application".to_owned(),
+            ..EntryFields::default()
+        };
         Self {
             key,
             path,
@@ -1400,12 +1402,6 @@ impl AppModel {
         self.saved_window_size = size;
     }
 
-    /// Problems in the open entry: empty fields, a missing program,
-    /// or an icon that cannot be found. Icon names use the icon cache.
-    fn entry_problems(&self, fields: &EntryFields) -> Vec<String> {
-        fields.problems(&mut |icon| cached_icon_handle(icon).is_some())
-    }
-
     fn update_title(&mut self) -> Task<cosmic::Action<Message>> {
         let page = self.active_page();
         self.set_header_title(WINDOW_TITLE.to_owned());
@@ -1445,7 +1441,7 @@ impl AppModel {
         self.confirm_bulk_delete = false;
     }
 
-        /// The entries the sidebar shows now, in list order.
+    /// The entries the sidebar shows now, in list order.
     fn entries_for_page(&self, page: Page) -> Vec<&DesktopEntry> {
         let query_lower = self.query.trim().to_lowercase();
         let mut entries = desktop::entries_for_source(&self.entries, page.source())
@@ -1829,10 +1825,10 @@ impl AppModel {
     fn new_app(&mut self) {
         self.text_fields_focused = 0;
         self.stash_form();
-        if self.active_page() == Page::System {
-            if let Some(id) = self.nav_id_for(Page::Local) {
-                self.nav.activate(id);
-            }
+        if self.active_page() == Page::System
+            && let Some(id) = self.nav_id_for(Page::Local)
+        {
+            self.nav.activate(id);
         }
         let file_name = self.free_local_file_name();
         let key = EntryKey {
@@ -1854,10 +1850,10 @@ impl AppModel {
             return;
         };
         self.stash_form();
-        if self.active_page() == Page::System {
-            if let Some(id) = self.nav_id_for(Page::Local) {
-                self.nav.activate(id);
-            }
+        if self.active_page() == Page::System
+            && let Some(id) = self.nav_id_for(Page::Local)
+        {
+            self.nav.activate(id);
         }
         let file_name = self.free_local_file_name();
         let key = EntryKey {
@@ -1996,8 +1992,7 @@ impl AppModel {
                 format!("new-app-{index}.desktop")
             };
             let on_disk = self.user_dir.join(&name).exists();
-            if name != ""
-                && !taken.contains(name.as_str())
+            if !taken.contains(name.as_str())
                 && !draft_names.contains(name.as_str())
                 && !on_disk
             {
@@ -2017,7 +2012,7 @@ impl AppModel {
                     key: form.key.clone(),
                     before,
                 });
-                self.finish_save(&form, &saved_path, force_local);
+                self.finish_save(&form, &saved_path);
                 self.refresh_menu_cache(std::slice::from_ref(&saved_path));
             }
             Err(error) => {
@@ -2071,7 +2066,7 @@ impl AppModel {
         &self,
         form: &Form,
         force_local: bool,
-    ) -> Result<(std::path::PathBuf, Option<Vec<u8>>), String> {
+    ) -> Result<(PathBuf, Option<Vec<u8>>), String> {
         if form.fields.name.trim().is_empty() {
             return Err("Name cannot be empty. Changes were not saved.".to_owned());
         }
@@ -2122,7 +2117,7 @@ impl AppModel {
         let save_local = force_local || form.key.source == Source::Local;
         if !save_local {
             let before = fs::read(&form.path).ok();
-            if form.path.exists() {
+            if before.is_some() {
                 let _ = desktop::backup_entry(&form.path);
             }
             match desktop::write_entry(&form.path, &content, false) {
@@ -2135,7 +2130,7 @@ impl AppModel {
         }
         let local_path = self.user_dir.join(&form.key.file_name);
         let before = fs::read(&local_path).ok();
-        if local_path.exists() {
+        if before.is_some() {
             let _ = desktop::backup_entry(&local_path);
         }
         match desktop::write_entry(&local_path, &content, true) {
@@ -2144,13 +2139,12 @@ impl AppModel {
         }
     }
 
-    fn finish_save(&mut self, form: &Form, saved_path: &Path, force_local: bool) {
+    fn finish_save(&mut self, form: &Form, saved_path: &Path) {
         let was_system = form.key.source == Source::System;
         let had_local_override = self
             .entries
             .iter()
             .any(|entry| entry.source == Source::Local && entry.file_name == form.key.file_name);
-        let _ = force_local;
         self.reload_entries();
         self.drafts.remove(&form.key);
         let reload_key = if form.is_new {
@@ -2306,14 +2300,14 @@ impl AppModel {
                     widget::text::caption(name.clone()),
                     widget::tooltip::Position::Top,
                 ));
-                if count % 4 == 0 {
+                if count.is_multiple_of(4) {
                     grid = grid.push(row);
                     row = widget::row::with_capacity(6)
                         .spacing(space.space_xs)
                         .align_y(Alignment::Center);
                 }
             }
-            if count % 4 != 0 {
+            if !count.is_multiple_of(4) {
                 grid = grid.push(row);
             }
             if total_matches == 0 {
@@ -2647,18 +2641,11 @@ impl AppModel {
 
     fn view_sidebar(&self, page: Page) -> Element<'_, Message> {
         let space = cosmic::theme::spacing();
-        let all_for_page: Vec<&DesktopEntry> =
-            desktop::entries_for_source(&self.entries, page.source())
-                .into_iter()
-                .filter(|entry| !(self.hide_hidden_apps && !entry.fields.visible()))
-                .collect();
-        let total = all_for_page.len();
-        let query_lower = self.query.trim().to_lowercase();
-        let mut entries = all_for_page
+        let total = desktop::entries_for_source(&self.entries, page.source())
             .into_iter()
-            .filter(|entry| desktop::matches_query_lower(entry, &query_lower))
-            .collect::<Vec<_>>();
-        self.order_entries(&mut entries);
+            .filter(|entry| !(self.hide_hidden_apps && !entry.fields.visible()))
+            .count();
+        let entries = self.entries_for_page(page);
 
         let system_ids = self
             .entries
@@ -3090,7 +3077,9 @@ impl AppModel {
             );
         }
 
-        let problems = self.entry_problems(&form.fields);
+        let problems = form
+            .fields
+            .problems(&mut |icon| cached_icon_handle(icon).is_some());
         let check_row = if problems.is_empty() {
             widget::row::with_capacity(2)
                 .push(widget::icon::from_name("emblem-ok-symbolic").size(16))
@@ -3562,9 +3551,7 @@ fn resolve_icon_handle(icon: &str) -> Option<Handle> {
     }
 
     let named = widget::icon::from_name(icon);
-    if named.clone().path().is_none() {
-        return None;
-    }
+    named.clone().path()?;
     Some(named.handle())
 }
 
@@ -4446,8 +4433,8 @@ mod hidden_group_tests {
         let hidden_entry = test_entry("hidden.desktop", true);
         let mut entries = vec![&hidden_entry, &visible_entry];
         order_entries(&mut entries, SortMode::NameAsc, true);
-        assert_eq!(entries[0].fields.visible(), true);
-        assert_eq!(entries[1].fields.visible(), false);
+        assert!(entries[0].fields.visible());
+        assert!(!entries[1].fields.visible());
     }
 
     #[test]
@@ -4647,22 +4634,6 @@ mod hidden_group_tests {
         assert!(!path.exists());
         // Removing a missing file is not an error.
         AppModel::write_history_bytes(&path, &None).unwrap();
-        // The undo stack keeps at most MAX_UNDO_STEPS records.
-        let mut stack: Vec<SaveHistory> = Vec::new();
-        for _ in 0..MAX_UNDO_STEPS + 5 {
-            stack.push(SaveHistory {
-                path: path.clone(),
-                key: EntryKey {
-                    source: Source::Local,
-                    file_name: "app.desktop".into(),
-                },
-                before: None,
-            });
-            if stack.len() > MAX_UNDO_STEPS {
-                stack.remove(0);
-            }
-        }
-        assert_eq!(stack.len(), MAX_UNDO_STEPS);
         let _ = fs::remove_dir_all(&root);
     }
 

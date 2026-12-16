@@ -26,7 +26,7 @@ impl Source {
 }
 
 /// The effective desktop-entry values used by the editor.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct EntryFields {
     pub entry_type: String,
     /// Desktop Entry Specification version, e.g. "1.1". Empty = absent.
@@ -75,36 +75,6 @@ pub struct ActionGroup {
     pub name: String,
     pub exec: String,
     pub icon: String,
-}
-
-impl Default for EntryFields {
-    fn default() -> Self {
-        Self {
-            entry_type: String::new(),
-            version: String::new(),
-            name: String::new(),
-            generic_name: String::new(),
-            comment: String::new(),
-            only_show_in: String::new(),
-            not_show_in: String::new(),
-            dbus_activatable: false,
-            try_exec: String::new(),
-            exec: String::new(),
-            icon: String::new(),
-            categories: String::new(),
-            keywords: String::new(),
-            mime_type: String::new(),
-            actions: String::new(),
-            working_dir: String::new(),
-            terminal: false,
-            startup_notify: false,
-            startup_wm_class: String::new(),
-            no_display: false,
-            hidden: false,
-            actions_groups: Vec::new(),
-            localized: Vec::new(),
-        }
-    }
 }
 
 impl EntryFields {
@@ -403,6 +373,14 @@ fn read_entry(source: Source, file_name: String, path: PathBuf) -> Option<Deskto
     })
 }
 
+/// Put the home folder in front of a leading `~/`.
+fn expand_home(path: &str) -> Option<PathBuf> {
+    match path.strip_prefix("~/") {
+        Some(home_path) => Some(PathBuf::from(std::env::var_os("HOME")?).join(home_path)),
+        None => Some(PathBuf::from(path)),
+    }
+}
+
 /// The program word of an `Exec` value. Quotes are removed.
 /// Leading `env` and `NAME=value` words are skipped.
 pub fn exec_program(exec: &str) -> &str {
@@ -436,17 +414,11 @@ fn split_first_word(text: &str) -> (&str, &str) {
 }
 
 fn icon_path_exists(icon: &str) -> bool {
-    let path = if let Some(uri_path) = icon.strip_prefix("file://") {
-        PathBuf::from(uri_path)
-    } else if let Some(home_path) = icon.strip_prefix("~/") {
-        match std::env::var_os("HOME") {
-            Some(home) => PathBuf::from(home).join(home_path),
-            None => return false,
-        }
-    } else {
-        PathBuf::from(icon)
+    let path = match icon.strip_prefix("file://") {
+        Some(uri_path) => Some(PathBuf::from(uri_path)),
+        None => expand_home(icon),
     };
-    path.is_file()
+    path.is_some_and(|path| path.is_file())
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -456,9 +428,8 @@ fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        return path
-            .metadata()
-            .is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0);
+        path.metadata()
+            .is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
     {
@@ -472,16 +443,8 @@ pub fn program_exists(program: &str) -> bool {
     if program.is_empty() {
         return false;
     }
-    if program.contains('/') || program.starts_with("~/") {
-        let path = if let Some(home_path) = program.strip_prefix("~/") {
-            match std::env::var_os("HOME") {
-                Some(home) => PathBuf::from(home).join(home_path),
-                None => return false,
-            }
-        } else {
-            PathBuf::from(program)
-        };
-        return is_executable_file(&path);
+    if program.contains('/') {
+        return expand_home(program).is_some_and(|path| is_executable_file(&path));
     }
     let Some(path) = std::env::var_os("PATH") else {
         return false;
@@ -509,10 +472,10 @@ fn sort_entries(entries: &mut [DesktopEntry]) {
 /// `None` means all effective entries: a local file replaces a system file
 /// with the same file name. `Some(Source::System)` returns only the system
 /// files, and `Some(Source::Local)` returns only the local files.
-pub fn entries_for_source<'a>(
-    entries: &'a [DesktopEntry],
+pub fn entries_for_source(
+    entries: &[DesktopEntry],
     source: Option<Source>,
-) -> Vec<&'a DesktopEntry> {
+) -> Vec<&DesktopEntry> {
     let mut selected = match source {
         Some(source) => entries
             .iter()

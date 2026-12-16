@@ -130,12 +130,11 @@ fn size_rank(dir: &Path) -> i64 {
         let name = part.as_os_str().to_string_lossy();
         if name.eq_ignore_ascii_case("scalable") {
             rank = rank.max(512);
-        } else if let Some(size) = name
+        } else if let Ok(size) = name
             .chars()
             .take_while(|ch| ch.is_ascii_digit())
             .collect::<String>()
             .parse::<i64>()
-            .ok()
         {
             rank = rank.max(size);
         }
